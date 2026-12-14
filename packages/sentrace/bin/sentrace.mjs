@@ -23,17 +23,30 @@ function hasFlag(args, name) {
   return args.includes(name);
 }
 
-function requirePool() {
-  const dbUrl = (process.env.DATABASE_URL || "").trim();
-  if (!dbUrl) {
-    console.error("Error: DATABASE_URL environment variable is required.");
-    process.exit(1);
+export function resolvePgModule(callerMetaUrl = import.meta.url) {
+  const candidates = [() => createRequire(callerMetaUrl)("pg")];
+  if (process.argv[1]) {
+    const argvPath = path.resolve(process.argv[1]);
+    candidates.push(() => createRequire(argvPath)("pg"));
   }
-  const reqFromCwd = createRequire(path.join(process.cwd(), "package.json"));
-  let pg;
-  try {
-    pg = reqFromCwd("pg");
-  } catch (_err) {
+  candidates.push(() => createRequire(path.join(process.cwd(), "package.json"))("pg"));
+
+  for (const tryLoad of candidates) {
+    try {
+      const mod = tryLoad();
+      if (mod && typeof mod.Pool === "function") {
+        return mod;
+      }
+    } catch (_err) {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+export function createCliPgPool(dbUrl, callerMetaUrl = import.meta.url) {
+  const pg = resolvePgModule(callerMetaUrl);
+  if (!pg) {
     console.error("Error: 'pg' package is required. Install it with `npm install pg` or `pnpm add pg`.");
     process.exit(1);
   }
@@ -46,19 +59,33 @@ function requirePool() {
   return pool;
 }
 
-export async function runStdioMcp(pool) {
-  const remoteRaw = process.env.SENTRACE_ENVIRONMENTS;
-  let remoteEnvironments = [];
-  if (remoteRaw) {
-    try {
-      const parsed = JSON.parse(remoteRaw);
-      if (Array.isArray(parsed)) {
-        remoteEnvironments = parsed;
-      }
-    } catch (_err) {
-      // Ignore invalid JSON
-    }
+function requirePool() {
+  const dbUrl = (process.env.DATABASE_URL || "").trim();
+  if (!dbUrl) {
+    console.error("Error: DATABASE_URL environment variable is required.");
+    process.exit(1);
   }
+  return createCliPgPool(dbUrl, import.meta.url);
+}
+
+export async function runStdioMcp(pool, remoteEnvironmentsOverride) {
+  const remoteEnvironments =
+    remoteEnvironmentsOverride !== undefined
+      ? remoteEnvironmentsOverride
+      : SentraceServer.parseRemoteEnvironmentsFromEnv();
+
+  const localReadOnly =
+    String(process.env.SENTRACE_MCP_READ_ONLY || "").toLowerCase() === "false" ||
+    String(process.env.SENTRACE_MCP_ALLOW_WRITE || "").toLowerCase() === "true"
+      ? false
+      : false; // Preserve read/write parity unless SENTRACE_MCP_READ_ONLY=true is explicitly set
+  const explicitReadOnly =
+    String(process.env.SENTRACE_MCP_READ_ONLY || "").toLowerCase() === "true";
+
+  const localEnvName =
+    (process.env.SENTRACE_LOCAL_ENV_NAME && process.env.SENTRACE_LOCAL_ENV_NAME.trim()) ||
+    (process.env.NODE_ENV && process.env.NODE_ENV.trim()) ||
+    "local";
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of rl) {
@@ -70,8 +97,9 @@ export async function runStdioMcp(pool) {
       const req = JSON.parse(trimmed);
       const res = await SentraceServer.handleMcpJsonRpc(
         {
-          pool,
-          localEnvironmentName: process.env.NODE_ENV || "local",
+          pool: pool || null,
+          localEnvironmentName: localEnvName,
+          localReadOnly: explicitReadOnly || localReadOnly,
           remoteEnvironments
         },
         req
@@ -107,7 +135,7 @@ Commands:
   tokens:list                     List MCP tokens
   tokens:revoke <id>              Revoke an MCP token
   retention:cleanup [--days 30]   Delete events older than N days and orphan issues
-  mcp                             Start local stdio MCP server
+  mcp                             Start stdio MCP server (DATABASE_URL and/or SENTRACE_ENVIRONMENTS)
 `);
     return;
   }
@@ -120,6 +148,26 @@ Commands:
       console.log(`Wrote Sentrace SQL schema to ${outFile}`);
     } else {
       process.stdout.write(SentraceServer.SENTRACE_SCHEMA_SQL);
+    }
+    return;
+  }
+
+  if (cmd === "mcp") {
+    const dbUrl = (process.env.DATABASE_URL || "").trim();
+    const remoteEnvs = SentraceServer.parseRemoteEnvironmentsFromEnv();
+    if (!dbUrl && remoteEnvs.length === 0) {
+      console.error(
+        "Error: Set DATABASE_URL (for local PostgreSQL) and/or SENTRACE_ENVIRONMENTS (for remote HTTP MCP federation)."
+      );
+      process.exit(1);
+    }
+    const pool = dbUrl ? createCliPgPool(dbUrl, import.meta.url) : null;
+    try {
+      await runStdioMcp(pool, remoteEnvs);
+    } finally {
+      if (pool) {
+        await pool.end();
+      }
     }
     return;
   }
@@ -195,8 +243,6 @@ Commands:
       console.log(
         `Deleted ${deletedEvents.rowCount || 0} events older than ${days} days and ${deletedIssues.rowCount || 0} orphan issues.`
       );
-    } else if (cmd === "mcp") {
-      await runStdioMcp(pool);
     } else {
       console.error(`Unknown command: ${cmd}`);
       process.exit(1);

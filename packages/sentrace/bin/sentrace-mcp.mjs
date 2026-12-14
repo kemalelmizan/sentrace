@@ -2,31 +2,26 @@
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { runStdioMcp } from "./sentrace.mjs";
+import { createCliPgPool, runStdioMcp } from "./sentrace.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgRoot = path.resolve(__dirname, "..");
+const require = createRequire(import.meta.url);
+const SentraceServer = require(path.join(pkgRoot, "dist/server-engine.cjs"));
 
 const dbUrl = (process.env.DATABASE_URL || "").trim();
-if (!dbUrl) {
-  console.error("Error: DATABASE_URL environment variable is required.");
+const remoteEnvironments = SentraceServer.parseRemoteEnvironmentsFromEnv();
+
+if (!dbUrl && remoteEnvironments.length === 0) {
+  console.error(
+    "Error: Set DATABASE_URL (for local PostgreSQL) and/or SENTRACE_ENVIRONMENTS (for remote HTTP MCP federation)."
+  );
   process.exit(1);
 }
 
-const reqFromCwd = createRequire(path.join(process.cwd(), "package.json"));
-let pg;
-try {
-  pg = reqFromCwd("pg");
-} catch (_err) {
-  console.error("Error: 'pg' package is required. Install it with `npm install pg` or `pnpm add pg`.");
-  process.exit(1);
-}
-
-const pool = new pg.Pool({ connectionString: dbUrl, max: 4, connectionTimeoutMillis: 5000 });
-if (typeof pool.on === "function") {
-  pool.on("error", (err) => {
-    console.warn("[sentrace] PostgreSQL idle client error:", err && err.message ? err.message : err);
-  });
-}
-runStdioMcp(pool)
-  .then(() => pool.end())
+const pool = dbUrl ? createCliPgPool(dbUrl, import.meta.url) : null;
+runStdioMcp(pool, remoteEnvironments)
+  .then(() => (pool ? pool.end() : undefined))
   .catch((err) => {
     console.error(err);
     process.exit(1);

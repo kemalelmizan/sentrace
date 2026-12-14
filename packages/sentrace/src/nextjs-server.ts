@@ -61,7 +61,8 @@ import {
   authenticateMcpToken,
   callMcpTool,
   handleMcpJsonRpc,
-  issueMcpToken
+  issueMcpToken,
+  parseRemoteEnvironmentsFromEnv
 } from "./server/mcp.ts";
 import {
   detectPublicBaseUrl,
@@ -196,7 +197,9 @@ export async function configure(
       release: detectServerRelease(options.release),
       publicBaseUrl: detectPublicBaseUrl(options.publicBaseUrl),
       mcp: options.mcp,
-      remoteEnvironments: options.remoteEnvironments ? [...options.remoteEnvironments] : []
+      remoteEnvironments: options.remoteEnvironments
+        ? [...options.remoteEnvironments]
+        : parseRemoteEnvironmentsFromEnv()
     });
     return serverInit({
       ...options,
@@ -581,6 +584,7 @@ export {
   authenticateMcpToken,
   handleMcpJsonRpc,
   callMcpTool,
+  parseRemoteEnvironmentsFromEnv,
   MCP_TOOL_DEFINITIONS,
   resetConfiguredServerState,
   resolveRequestId,

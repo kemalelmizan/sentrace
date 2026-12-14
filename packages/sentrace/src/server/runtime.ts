@@ -6,6 +6,7 @@ import {
   parseSentryEnvelope,
   persistNormalizedEvent
 } from "./ingestion.ts";
+import { parseRemoteEnvironmentsFromEnv } from "./mcp.ts";
 import type { RemoteEnvironmentConfig } from "./mcp.ts";
 import { ensureSchema } from "./schema.ts";
 import type { PgPoolLike } from "./schema.ts";
@@ -215,7 +216,9 @@ export async function initializeSelfHostedRuntime(
   const environment = detectServerEnvironment(options.environment);
   const release = detectServerRelease(options.release);
   const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
-  const remoteEnvironments = options.remoteEnvironments ? [...options.remoteEnvironments] : [];
+  const remoteEnvironments = options.remoteEnvironments
+    ? [...options.remoteEnvironments]
+    : parseRemoteEnvironmentsFromEnv();
   const mcp = options.mcp;
 
   const baseState: ConfiguredServerState = {

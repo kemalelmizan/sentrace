@@ -495,6 +495,7 @@ const NEXTJS_SERVER_EXPORTS = [
   "authenticateMcpToken",
   "handleMcpJsonRpc",
   "callMcpTool",
+  "parseRemoteEnvironmentsFromEnv",
   "MCP_TOOL_DEFINITIONS",
   "resetConfiguredServerState",
   "captureRequestError",
@@ -657,6 +658,7 @@ module.exports = {
   authenticateMcpToken,
   handleMcpJsonRpc,
   callMcpTool,
+  parseRemoteEnvironmentsFromEnv,
   initializeSelfHostedRuntime
 };
 `;

@@ -246,6 +246,7 @@ module.exports = {
 
   fs.cpSync(path.join(pkgRoot, "package.json"), path.join(pkgDir, "package.json"));
   fs.cpSync(path.join(pkgRoot, "dist"), path.join(pkgDir, "dist"), { recursive: true });
+  fs.cpSync(path.join(pkgRoot, "bin"), path.join(pkgDir, "bin"), { recursive: true });
   fs.cpSync(path.join(pkgRoot, "react"), path.join(pkgDir, "react"), { recursive: true });
   fs.cpSync(path.join(pkgRoot, "nextjs"), path.join(pkgDir, "nextjs"), { recursive: true });
 
@@ -744,6 +745,191 @@ module.exports = { Pool: MockPgPool };
     delete globalThis.__throwDynamicServerUsage;
     delete globalThis.__lastCreatedPgPool;
     process.chdir(prevCwd);
+    harness.cleanup();
+  }
+});
+
+test("Federated HTTP fan-out (staging/production/all), remote-only sentrace-mcp without DATABASE_URL, and IDE cwd-independent pg resolution", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const harness = createSelfHostedHarness();
+  const emptyIdeCwd = fs.mkdtempSync(path.join(os.tmpdir(), "sentrace-ide-home-"));
+
+  try {
+    const Sentrace = await import(
+      pathToFileURL(path.join(harness.pkgDir, "dist/nextjs.server.mjs")).href
+    );
+    Sentrace.resetServerClient();
+    Sentrace.resetConfiguredServerState();
+
+    // 1. Setup local DB + staging remote DB (served over mocked fetch -> handlers.POST) + broken production remote
+    const localPool = createMockPgPool();
+    const stagingPool = createMockPgPool();
+    await Sentrace.ensureSchema(localPool);
+    await Sentrace.ensureSchema(stagingPool);
+
+    await Sentrace.configure({ projectSlug: "idcard", pool: stagingPool });
+    const { rawToken: stagingToken } = await Sentrace.issueMcpToken(stagingPool, { name: "staging-fed" });
+    Sentrace.reportError(new Error("Shared payment crash"), { surface: "checkout" });
+    await Sentrace.flush(1000);
+
+    // Switch global server runtime to localPool while routing https://staging.example.com/sentrace/mcp to stagingPool
+    await Sentrace.configure({ projectSlug: "idcard", pool: localPool });
+    Sentrace.reportError(new Error("Shared payment crash"), { surface: "checkout" });
+    await Sentrace.flush(1000);
+
+    const mockFedFetch = async (url, init) => {
+      const urlStr = String(url);
+      if (urlStr === "https://staging.example.com/sentrace/mcp") {
+        const body = JSON.parse(String(init.body));
+        const auth = (init.headers && (init.headers.Authorization || init.headers.authorization)) || "";
+        if (auth !== `Bearer ${stagingToken}`) {
+          return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+        }
+        const rpcRes = await Sentrace.handleMcpJsonRpc(
+          { pool: stagingPool, localEnvironmentName: "staging", scopes: "read write" },
+          body
+        );
+        return new Response(JSON.stringify(rpcRes), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (urlStr === "https://prod.example.com/sentrace/mcp") {
+        return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const remoteEnvironments = [
+      { name: "staging", url: "https://staging.example.com/sentrace/mcp", token: stagingToken },
+      { name: "production", url: "https://prod.example.com/sentrace/mcp", token: "snt_mcp_invalid", readOnly: true }
+    ];
+
+    const fedCtx = {
+      pool: localPool,
+      localEnvironmentName: "local",
+      remoteEnvironments,
+      fetchImpl: mockFedFetch
+    };
+
+    // A. list_environments pings local + remotes
+    const envsOut = await Sentrace.callMcpTool(fedCtx, "list_environments", {});
+    assert.deepEqual(envsOut.environments, [
+      { name: "local", transport: "local", status: "connected" },
+      { name: "staging", transport: "http", url: "https://staging.example.com/sentrace/mcp", status: "connected" },
+      { name: "production", transport: "http", url: "https://prod.example.com/sentrace/mcp", status: "authentication_failed" }
+    ]);
+
+    // B. Single remote environment query (environment: "staging") forwards over HTTP fetch
+    const stagingIssues = await Sentrace.callMcpTool(fedCtx, "list_issues", { environment: "staging" });
+    assert.equal(stagingIssues.environment, "staging");
+    assert.equal(stagingIssues.issues.length, 1);
+    assert.equal(stagingIssues.issues[0].environment, "staging");
+
+    // C. Federated fan-out (environment: "all") merges local + staging, correlates fingerprints, and isolates production auth failure!
+    const allIssues = await Sentrace.callMcpTool(fedCtx, "list_issues", { environment: "all" });
+    assert.equal(allIssues.environment, "all");
+    assert.deepEqual(allIssues.environments_queried, ["local", "staging", "production"]);
+    assert.equal(allIssues.issues.length, 2);
+    assert.equal(allIssues.fingerprint_correlations.length, 1);
+    assert.deepEqual(allIssues.fingerprint_correlations[0].environments.sort(), ["local", "staging"]);
+    assert.equal(allIssues.errors.length, 1);
+    assert.equal(allIssues.errors[0].environment, "production");
+    assert.equal(allIssues.errors[0].category, "authentication_failed");
+
+    // D. Remote-only mode (pool: null, zero local Postgres!) defaults to first remote environment ("staging")
+    const remoteOnlyProjects = await Sentrace.callMcpTool(
+      { pool: null, remoteEnvironments, fetchImpl: mockFedFetch },
+      "list_projects",
+      {}
+    );
+    assert.equal(remoteOnlyProjects.environment, "staging");
+    assert.equal(remoteOnlyProjects.projects[0].slug, "idcard");
+
+    // E. Mutations reject environment="all" and readOnly environments
+    await assert.rejects(
+      () => Sentrace.callMcpTool(fedCtx, "update_issue_status", { environment: "all", issue_id: 1, status: "resolved" }),
+      /cannot target 'all'/
+    );
+    await assert.rejects(
+      () => Sentrace.callMcpTool(fedCtx, "update_issue_status", { environment: "production", issue_id: 1, status: "resolved" }),
+      /read-only/
+    );
+
+    // 2. Verify bin/sentrace-mcp.mjs runs in remote-only mode WITHOUT DATABASE_URL and WITHOUT pg installed, even when spawned from empty IDE cwd!
+    const remoteOnlyRun = spawnSync(
+      process.execPath,
+      [path.join(harness.pkgDir, "bin/sentrace-mcp.mjs")],
+      {
+        cwd: emptyIdeCwd,
+        env: {
+          ...process.env,
+          DATABASE_URL: "",
+          SENTRACE_ENVIRONMENTS: JSON.stringify([
+            { name: "staging", url: "http://127.0.0.1:1/sentrace/mcp", token: "snt_mcp_testtoken1234567890123456" }
+          ])
+        },
+        input:
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) +
+          "\n" +
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_environments", arguments: {} } }) +
+          "\n",
+        encoding: "utf8"
+      }
+    );
+    assert.equal(remoteOnlyRun.status, 0, `stderr: ${remoteOnlyRun.stderr}`);
+    const stdoutLines = remoteOnlyRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(stdoutLines.length, 2);
+    assert.equal(stdoutLines[0].result.serverInfo.version, "0.2.4");
+    assert.equal(stdoutLines[1].result.structuredContent.environments[0].name, "staging");
+    assert.equal(stdoutLines[1].result.structuredContent.environments[0].status, "unreachable");
+
+    // 3. Verify bin/sentrace-mcp.mjs resolves pg via createRequire(import.meta.url) when IDE spawns with cwd = emptyIdeCwd!
+    const pgMockDir = path.join(harness.tmpDir, "node_modules/pg");
+    fs.mkdirSync(pgMockDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pgMockDir, "package.json"),
+      JSON.stringify({ name: "pg", version: "8.22.0", main: "./index.js" })
+    );
+    fs.writeFileSync(
+      path.join(pgMockDir, "index.js"),
+      `"use strict";
+class IdeMockPool {
+  on() {}
+  async query(sql) {
+    if (sql.includes("SELECT 1")) return { rows: [{ "?column?": 1 }] };
+    return { rows: [{ id: 1, name: "idcard", slug: "idcard", created_at: "2026-12-14T00:00:00Z" }] };
+  }
+  async end() {}
+}
+module.exports = { Pool: IdeMockPool };
+`
+    );
+
+    const ideLocalRun = spawnSync(
+      process.execPath,
+      [path.join(harness.pkgDir, "bin/sentrace-mcp.mjs")],
+      {
+        cwd: emptyIdeCwd, // CWD has NO package.json and NO node_modules!
+        env: {
+          ...process.env,
+          DATABASE_URL: "postgres://localhost:5432/idcard",
+          SENTRACE_ENVIRONMENTS: ""
+        },
+        input:
+          JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "list_projects", arguments: {} } }) +
+          "\n",
+        encoding: "utf8"
+      }
+    );
+    assert.equal(ideLocalRun.status, 0, `IDE spawn failed: ${ideLocalRun.stderr}`);
+    const ideLine = JSON.parse(ideLocalRun.stdout.trim());
+    assert.equal(ideLine.result.structuredContent.projects[0].slug, "idcard");
+
+    Sentrace.resetServerClient();
+    Sentrace.resetConfiguredServerState();
+  } finally {
+    fs.rmSync(emptyIdeCwd, { recursive: true, force: true });
     harness.cleanup();
   }
 });
