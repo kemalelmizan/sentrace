@@ -1,0 +1,13 @@
+{
+  "name": "sentrace/nextjs",
+  "type": "commonjs",
+  "main": "./index.js",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "browser": {
+    "./index.js": "./client.js",
+    "./index.mjs": "./client.mjs",
+    "./index.d.ts": "./client.d.ts"
+  },
+  "sideEffects": false
+}

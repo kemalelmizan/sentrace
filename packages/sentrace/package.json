@@ -46,19 +46,51 @@
       "import": "./dist/react.mjs",
       "require": "./dist/react.cjs"
     },
+    "./nextjs": {
+      "browser": {
+        "types": "./dist/nextjs.client.d.ts",
+        "import": "./dist/nextjs.client.mjs",
+        "require": "./dist/nextjs.client.cjs"
+      },
+      "react-server": {
+        "types": "./dist/nextjs.server.d.ts",
+        "import": "./dist/nextjs.server.mjs",
+        "require": "./dist/nextjs.server.cjs"
+      },
+      "edge-light": {
+        "types": "./dist/nextjs.server.d.ts",
+        "import": "./dist/nextjs.server.mjs",
+        "require": "./dist/nextjs.server.cjs"
+      },
+      "node": {
+        "types": "./dist/nextjs.server.d.ts",
+        "import": "./dist/nextjs.server.mjs",
+        "require": "./dist/nextjs.server.cjs"
+      },
+      "default": {
+        "types": "./dist/nextjs.server.d.ts",
+        "import": "./dist/nextjs.server.mjs",
+        "require": "./dist/nextjs.server.cjs"
+      }
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
     "react",
+    "nextjs",
     "LICENSE.txt",
     "README.md"
   ],
   "peerDependencies": {
-    "react": ">=16.8.0"
+    "react": ">=16.8.0",
+    "next": ">=15.0.0"
   },
   "peerDependenciesMeta": {
     "react": {
+      "optional": true
+    },
+    "next": {
       "optional": true
     }
   },

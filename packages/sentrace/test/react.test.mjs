@@ -240,8 +240,8 @@ function createSimulatedNodeModulesWorkspace() {
 test("package.json declares zero runtime dependencies and optional react >= 16.8.0 peerDependency with legacy react/ directory", () => {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
   assert.equal(pkgJson.dependencies, undefined);
-  assert.deepEqual(pkgJson.peerDependencies, { react: ">=16.8.0" });
-  assert.deepEqual(pkgJson.peerDependenciesMeta, { react: { optional: true } });
+  assert.equal(pkgJson.peerDependencies.react, ">=16.8.0");
+  assert.deepEqual(pkgJson.peerDependenciesMeta.react, { optional: true });
   assert.ok(pkgJson.files.includes("dist"));
   assert.ok(pkgJson.files.includes("react"));
   assert.deepEqual(pkgJson.exports["./react"], {

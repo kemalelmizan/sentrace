@@ -146,6 +146,91 @@ Sentrace.configure do |config|
 end
 ```
 
+## Next.js Integration (`sentrace/nextjs`)
+
+`sentrace/nextjs` supports Next.js App Router (Next.js 15/16+, Node.js, Edge, and browser runtimes) via conditional `package.json` exports with zero runtime dependencies.
+
+1. **Server instrumentation (`src/instrumentation.ts`)**:
+
+```ts
+import * as Sentrace from "sentrace/nextjs";
+
+export function register() {
+  Sentrace.init({
+    dsn: process.env.SENTRACE_DSN,
+    environment: process.env.NODE_ENV,
+    release: process.env.NEXT_PUBLIC_APP_RELEASE
+  });
+}
+
+export const onRequestError = Sentrace.captureRequestError;
+```
+
+2. **Client instrumentation (`src/instrumentation-client.ts`)**:
+
+```ts
+import * as Sentrace from "sentrace/nextjs";
+
+Sentrace.init({
+  dsn: process.env.NEXT_PUBLIC_SENTRACE_DSN,
+  environment: process.env.NODE_ENV,
+  release: process.env.NEXT_PUBLIC_APP_RELEASE
+});
+
+export const onRouterTransitionStart = Sentrace.captureRouterTransitionStart;
+```
+
+3. **Global error boundary (`src/app/global-error.tsx`)**:
+
+```tsx
+"use client";
+
+import { useEffect } from "react";
+import { captureNextError } from "sentrace/nextjs";
+
+export default function GlobalError({
+  error,
+  reset
+}: {
+  error: Error & { digest?: string };
+  reset: () => void;
+}) {
+  useEffect(() => {
+    captureNextError(error);
+  }, [error]);
+
+  return (
+    <html>
+      <body>
+        <h2>Something went wrong</h2>
+        <button type="button" onClick={reset}>
+          Try again
+        </button>
+      </body>
+    </html>
+  );
+}
+```
+
+4. **Request ID propagation (`src/proxy.ts` or `middleware.ts`) & Auth.js session helper**:
+
+```ts
+import { NextResponse, type NextRequest } from "next/server";
+import { propagateRequestId, resolveRequestId, setUserFromSession } from "sentrace/nextjs";
+
+export function proxy(request: NextRequest) {
+  const requestId = resolveRequestId(request.headers);
+  const requestHeaders = new Headers(request.headers);
+  propagateRequestId(requestHeaders, requestId);
+
+  const response = NextResponse.next({ request: { headers: requestHeaders } });
+  propagateRequestId(response.headers, requestId);
+  return response;
+}
+```
+
+Use `setUserFromSession(session)` in a server handler or client effect to map `{ user: { id, email, name } }` (or `null` on sign-out) onto the active Sentrace scope.
+
 ## License
 
 Released under the [MIT License](LICENSE.txt).

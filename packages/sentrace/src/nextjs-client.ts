@@ -1,0 +1,140 @@
+import {
+  BrowserClient,
+  addBreadcrumb,
+  captureEvent,
+  captureException,
+  captureMessage,
+  clearBreadcrumbs,
+  close,
+  flush,
+  getClient,
+  getConfig,
+  getCurrentScope,
+  getGlobalScope,
+  getIsolationScope,
+  init,
+  isEnabled,
+  isInitialized,
+  lastEventId,
+  resetClient,
+  setContext,
+  setExtra,
+  setExtras,
+  setTag,
+  setTags,
+  setUser,
+  withScope
+} from "./client.ts";
+import {
+  SDK_CLIENT,
+  SDK_NAME,
+  VERSION,
+  buildEnvelopeEndpoint,
+  formatPublicDsn,
+  isSameOrAllowedOrigin,
+  parseDsn,
+  scrubUrl
+} from "./dsn.ts";
+import { generateEventId, serializeEnvelope } from "./envelope.ts";
+import {
+  isNextControlFlowError,
+  mapSessionUser,
+  propagateRequestId,
+  resolveRequestId
+} from "./nextjs-shared.ts";
+import type { SessionLike } from "./nextjs-shared.ts";
+import { ErrorBoundary, withErrorBoundary } from "./react.ts";
+import { Scope } from "./scope.ts";
+import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
+import { createBrowserTransport } from "./transport.ts";
+import type { CaptureContext } from "./types.ts";
+
+export function captureRouterTransitionStart(url: string, navigationType = "push"): void {
+  addBreadcrumb({
+    type: "navigation",
+    category: "navigation",
+    data: {
+      to: scrubUrl(url),
+      navigationType
+    }
+  });
+}
+
+export function captureNextError(error: unknown, captureContext?: CaptureContext): string {
+  const client = getClient();
+  if (!client) {
+    return "";
+  }
+  const digest =
+    error && typeof error === "object" && typeof (error as { digest?: unknown }).digest === "string"
+      ? (error as { digest: string }).digest
+      : undefined;
+
+  return withScope((scope) => {
+    if (digest) {
+      scope.setTag("nextjs_digest", digest);
+      scope.setExtra("digest", digest);
+    }
+    if (captureContext) {
+      scope.applyCaptureContext(captureContext);
+    }
+    return client.captureExceptionWithMeta(error, scope, undefined, {
+      handled: false,
+      mechanismType: "nextjs.error_boundary"
+    });
+  });
+}
+
+export function setUserFromSession(session: SessionLike | null | undefined): void {
+  setUser(mapSessionUser(session));
+}
+
+export {
+  VERSION,
+  SDK_NAME,
+  SDK_CLIENT,
+  BrowserClient,
+  Scope,
+  ErrorBoundary,
+  withErrorBoundary,
+  init,
+  getConfig,
+  getClient,
+  isInitialized,
+  isEnabled,
+  lastEventId,
+  getCurrentScope,
+  getGlobalScope,
+  getIsolationScope,
+  withScope,
+  captureException,
+  captureMessage,
+  captureEvent,
+  addBreadcrumb,
+  clearBreadcrumbs,
+  setTag,
+  setTags,
+  setUser,
+  setContext,
+  setExtra,
+  setExtras,
+  flush,
+  close,
+  resetClient,
+  resolveRequestId,
+  propagateRequestId,
+  isNextControlFlowError,
+  mapSessionUser,
+  parseDsn,
+  formatPublicDsn,
+  buildEnvelopeEndpoint,
+  isSameOrAllowedOrigin,
+  scrubUrl,
+  generateEventId,
+  serializeEnvelope,
+  createBrowserTransport,
+  isInAppFilename,
+  parseStackLine,
+  parseStackFrames,
+  extractExceptionChain
+};
