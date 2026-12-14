@@ -7,6 +7,7 @@ export interface PgPoolLike {
   query<R = Record<string, unknown>>(text: string, values?: unknown[]): Promise<PgQueryResult<R>>;
   connect?(): Promise<PgPoolClientLike>;
   end?(): Promise<void>;
+  on?(event: "error", listener: (err: unknown) => void): unknown;
 }
 
 export interface PgPoolClientLike {

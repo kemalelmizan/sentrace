@@ -115,11 +115,21 @@ export function createPgPool(databaseUrl: string): PgPoolLike {
     );
   }
 
-  return new pgMod.Pool({
+  const pool = new pgMod.Pool({
     connectionString: databaseUrl,
     max: 4,
     connectionTimeoutMillis: 5000
   });
+  if (pool && typeof pool.on === "function") {
+    pool.on("error", (err: unknown) => {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : String(err);
+      console.warn("[sentrace] PostgreSQL idle client error:", msg);
+    });
+  }
+  return pool;
 }
 
 export async function withPgTransaction<T>(

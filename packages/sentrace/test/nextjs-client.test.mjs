@@ -171,3 +171,120 @@ test("init({ dsn: '' }) treats empty/whitespace strings as unset and falls back 
     harness.cleanup();
   }
 });
+
+test("BrowserClient lazily hydrates streamed <meta name='sentrace-dsn'> after init() and aligns same-host protocol", async () => {
+  const harness = createNextClientHarness();
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  try {
+    let metaMap = {};
+    globalThis.document = {
+      querySelector(selector) {
+        return metaMap[selector] || null;
+      }
+    };
+    globalThis.window = {
+      location: {
+        protocol: "https:",
+        host: "idcard.example.com",
+        href: "https://idcard.example.com/dashboard"
+      }
+    };
+
+    const SentraceNextClient = await import(
+      pathToFileURL(path.join(harness.pkgDir, "dist/nextjs.client.mjs")).href
+    );
+    SentraceNextClient.resetClient();
+
+    const capturedEndpoints = [];
+    const capturedEvents = [];
+
+    // 1. init() runs before streamed <meta> tags arrive in document
+    SentraceNextClient.init({
+      autoInstrumentBrowser: false,
+      transport: (_dsn, endpointUrl) => ({
+        send: async (env) => {
+          capturedEndpoints.push(endpointUrl);
+          capturedEvents.push(parseEnvelope(env).event);
+          return { statusCode: 200 };
+        },
+        flush: async () => true
+      })
+    });
+
+    assert.equal(SentraceNextClient.isEnabled(), false);
+
+    // 2. RSC layout finishes streaming <meta name="sentrace-*"> (note http:// scheme behind proxy)
+    metaMap = {
+      'meta[name="sentrace-dsn"]': {
+        getAttribute: () => "http://pub_streamed@idcard.example.com/sentrace/3"
+      },
+      'meta[name="sentrace-environment"]': {
+        getAttribute: () => "staging"
+      },
+      'meta[name="sentrace-release"]': {
+        getAttribute: () => "rel-streamed-1"
+      },
+      'meta[name="sentrace-request-id"]': {
+        getAttribute: () => "req-streamed-99"
+      }
+    };
+
+    assert.equal(SentraceNextClient.isEnabled(), true);
+    assert.equal(SentraceNextClient.getConfig().environment, "staging");
+    assert.equal(SentraceNextClient.getConfig().release, "rel-streamed-1");
+
+    SentraceNextClient.captureException(new Error("Hydrated crash"));
+    assert.equal(capturedEndpoints.length, 1);
+    // Upgraded http:// -> https:// to match window.location.protocol on same host
+    assert.ok(
+      capturedEndpoints[0].startsWith("https://idcard.example.com/sentrace/api/3/envelope?"),
+      `Expected https:// endpoint, got ${capturedEndpoints[0]}`
+    );
+    assert.equal(capturedEvents[0].environment, "staging");
+    assert.equal(capturedEvents[0].release, "rel-streamed-1");
+    assert.equal(capturedEvents[0].tags.request_id, "req-streamed-99");
+
+    // 3. Also aligns https:// -> http:// on dual-port HTTP staging host
+    SentraceNextClient.resetClient();
+    globalThis.window = {
+      location: {
+        protocol: "http:",
+        host: "staging.example.com:8080",
+        href: "http://staging.example.com:8080/"
+      }
+    };
+    const httpEndpoints = [];
+    SentraceNextClient.init({
+      dsn: "https://pub_dual@staging.example.com:8080/sentrace/4",
+      autoInstrumentBrowser: false,
+      railsIntegration: false,
+      transport: (_dsn, endpointUrl) => ({
+        send: async () => {
+          httpEndpoints.push(endpointUrl);
+          return { statusCode: 200 };
+        },
+        flush: async () => true
+      })
+    });
+    SentraceNextClient.captureMessage("Dual port test");
+    assert.ok(
+      httpEndpoints[0].startsWith("http://staging.example.com:8080/sentrace/api/4/envelope?"),
+      `Expected http:// endpoint, got ${httpEndpoints[0]}`
+    );
+
+    SentraceNextClient.resetClient();
+  } finally {
+    if (prevDocument === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = prevDocument;
+    }
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    harness.cleanup();
+  }
+});

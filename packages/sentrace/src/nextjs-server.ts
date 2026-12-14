@@ -65,11 +65,15 @@ import {
 } from "./server/mcp.ts";
 import {
   detectPublicBaseUrl,
+  detectServerEnvironment,
+  detectServerRelease,
   getConfiguredServerState,
+  getGlobalServerRuntimeSlot,
   initializeSelfHostedRuntime,
-  resetConfiguredServerState
+  resetConfiguredServerState,
+  setConfiguredServerState
 } from "./server/runtime.ts";
-import type { SentraceConfigureOptions } from "./server/runtime.ts";
+import type { McpEndpointOptions, SentraceConfigureOptions } from "./server/runtime.ts";
 import { SENTRACE_SCHEMA_SQL, ensureSchema } from "./server/schema.ts";
 import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
 import type { CaptureContext } from "./types.ts";
@@ -81,9 +85,6 @@ export interface SentraceMetaTagsProps {
   requestId?: string;
   headers?: HeaderInput;
 }
-
-let pendingConfigureOptions: SentraceConfigureOptions | null = null;
-let lastConfigureRetryAt = 0;
 
 function unwrapDefaultExport<T>(mod: T & { default?: T }, checkKey: keyof T): T {
   if (
@@ -183,10 +184,20 @@ export function withErrorBoundary<P extends Record<string, unknown>>(
 export async function configure(
   options: SentraceConfigureOptions = {}
 ): Promise<ReturnType<typeof serverInit>> {
+  const slot = getGlobalServerRuntimeSlot();
   const isEdgeRuntime =
     typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
   if (isEdgeRuntime && !options.dsn && !options.pool) {
-    pendingConfigureOptions = null;
+    slot.pendingConfigureOptions = null;
+    setConfiguredServerState({
+      pool: null,
+      project: null,
+      environment: detectServerEnvironment(options.environment),
+      release: detectServerRelease(options.release),
+      publicBaseUrl: detectPublicBaseUrl(options.publicBaseUrl),
+      mcp: options.mcp,
+      remoteEnvironments: options.remoteEnvironments ? [...options.remoteEnvironments] : []
+    });
     return serverInit({
       ...options,
       dsn: null,
@@ -194,65 +205,81 @@ export async function configure(
     });
   }
 
-  try {
-    const { state, syntheticDsn, transportFactory } = await initializeSelfHostedRuntime(options);
-    pendingConfigureOptions = null;
-    if (syntheticDsn && transportFactory) {
+  const runConfigure = async (): Promise<ReturnType<typeof serverInit>> => {
+    try {
+      const { state, syntheticDsn, transportFactory } = await initializeSelfHostedRuntime(options);
+      slot.pendingConfigureOptions = null;
+      if (syntheticDsn && transportFactory) {
+        return serverInit({
+          ...options,
+          dsn: syntheticDsn,
+          environment: state.environment,
+          release: state.release !== null ? state.release : undefined,
+          transport: transportFactory
+        });
+      }
       return serverInit({
         ...options,
-        dsn: syntheticDsn,
         environment: state.environment,
-        release: state.release !== null ? state.release : undefined,
-        transport: transportFactory
+        release: state.release !== null ? state.release : undefined
+      });
+    } catch (err) {
+      if (options.strict === true) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[sentrace] Failed to initialize self-hosted PostgreSQL runtime (fail-open): ${msg}`);
+      slot.pendingConfigureOptions = options;
+      slot.lastConfigureRetryAt = Date.now();
+      return serverInit({
+        ...options,
+        dsn: null,
+        enabled: false
       });
     }
-    return serverInit({
-      ...options,
-      environment: state.environment,
-      release: state.release !== null ? options.release : undefined
-    });
-  } catch (err) {
-    if (options.strict === true) {
-      throw err;
+  };
+
+  const inFlight = runConfigure();
+  slot.configurePromise = inFlight;
+  try {
+    return await inFlight;
+  } finally {
+    if (slot.configurePromise === inFlight) {
+      slot.configurePromise = null;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[sentrace] Failed to initialize self-hosted PostgreSQL runtime (fail-open): ${msg}`);
-    pendingConfigureOptions = options;
-    lastConfigureRetryAt = Date.now();
-    return serverInit({
-      ...options,
-      dsn: null,
-      enabled: false
-    });
   }
 }
 
 async function ensureConfiguredRetry(): Promise<void> {
-  if (!pendingConfigureOptions) {
+  const slot = getGlobalServerRuntimeSlot();
+  if (slot.configurePromise) {
+    try {
+      await slot.configurePromise;
+    } catch (_err) {
+      // Ignore failed concurrent configure
+    }
+    return;
+  }
+  if (!slot.pendingConfigureOptions) {
     return;
   }
   const client = getServerClient();
   if (client && client.isEnabled()) {
-    pendingConfigureOptions = null;
+    slot.pendingConfigureOptions = null;
     return;
   }
   const now = Date.now();
-  if (now - lastConfigureRetryAt < 5000) {
+  if (now - slot.lastConfigureRetryAt < 5000) {
     return;
   }
-  lastConfigureRetryAt = now;
-  const opts = pendingConfigureOptions;
+  slot.lastConfigureRetryAt = now;
+  const opts = slot.pendingConfigureOptions;
   await configure(opts);
 }
 
 export async function SentraceMetaTags(
   props: SentraceMetaTagsProps = {}
 ): Promise<ReactNamespace.ReactNode> {
-  const state = getConfiguredServerState();
-  if (!state.project) {
-    return null;
-  }
-
   let hdrs: HeaderInput = props.headers;
   if (!hdrs) {
     let nextHeadersMod: { headers?: () => unknown } | null = null;
@@ -264,10 +291,23 @@ export async function SentraceMetaTags(
     if (nextHeadersMod && typeof nextHeadersMod.headers === "function") {
       try {
         hdrs = (await nextHeadersMod.headers()) as unknown as HeaderInput;
-      } catch (_callErr) {
-        // Not inside a Next.js request context
+      } catch (callErr) {
+        if (
+          callErr &&
+          typeof callErr === "object" &&
+          (callErr as { digest?: unknown }).digest === "DYNAMIC_SERVER_USAGE"
+        ) {
+          throw callErr;
+        }
+        // Outside a Next.js request context
       }
     }
+  }
+
+  await ensureConfiguredRetry();
+  const state = getConfiguredServerState();
+  if (!state.project) {
+    return null;
   }
 
   const readHdr = (name: string): string | undefined => {
@@ -383,6 +423,7 @@ export function reportError(error: unknown, context: ReportErrorContext = {}): s
   try {
     const client = getServerClient();
     if (!client || !client.isEnabled()) {
+      void ensureConfiguredRetry();
       return "";
     }
     if (!context.captureControlFlowErrors && isNextControlFlowError(error)) {
@@ -501,6 +542,8 @@ export async function captureRequestError(
   const timeout = options && options.flushTimeout !== undefined ? options.flushTimeout : 2000;
   await client.flush(timeout);
 }
+
+export type { McpEndpointOptions };
 
 export {
   VERSION,

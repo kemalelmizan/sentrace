@@ -44,20 +44,72 @@ function matchesPattern(value: string, pattern: string | RegExp): boolean {
   return pattern.test(value);
 }
 
+function alignBrowserDsnProtocol(dsn: ParsedDsn): ParsedDsn {
+  const g = getGlobalObject() as {
+    window?: { location?: { protocol?: string; host?: string; href?: string } };
+  };
+  const loc = g.window && g.window.location ? g.window.location : undefined;
+  if (!loc) {
+    return dsn;
+  }
+
+  let locProtocol = typeof loc.protocol === "string" ? loc.protocol.toLowerCase() : "";
+  let locHost = typeof loc.host === "string" ? loc.host.toLowerCase() : "";
+  if ((!locProtocol || !locHost) && typeof loc.href === "string" && loc.href) {
+    try {
+      const parsedLoc = new URL(loc.href);
+      if (!locProtocol) {
+        locProtocol = parsedLoc.protocol.toLowerCase();
+      }
+      if (!locHost) {
+        locHost = parsedLoc.host.toLowerCase();
+      }
+    } catch (_err) {
+      // Ignore malformed location.href
+    }
+  }
+
+  if (locProtocol !== "http:" && locProtocol !== "https:") {
+    return dsn;
+  }
+  const dsnAuthority = (dsn.port ? `${dsn.host}:${dsn.port}` : dsn.host).toLowerCase();
+  if (!locHost || dsnAuthority !== locHost) {
+    return dsn;
+  }
+  const desiredProtocol: "http" | "https" = locProtocol === "https:" ? "https" : "http";
+  if (dsn.protocol === desiredProtocol) {
+    return dsn;
+  }
+  return {
+    ...dsn,
+    protocol: desiredProtocol
+  };
+}
+
 export class BrowserClient {
-  declare readonly config: FrozenClientConfig;
+  declare private currentConfig: FrozenClientConfig;
   declare private readonly options: SentraceOptions;
-  declare private readonly parsedDsn: ParsedDsn | null;
-  declare private readonly endpointUrl: string | null;
-  declare private readonly transport: Transport | null;
+  declare private readonly boundScope: Scope;
+  declare private readonly canHydrateFromMeta: boolean;
+  declare private readonly hasExplicitEnv: boolean;
+  declare private readonly hasExplicitRelease: boolean;
+  declare private parsedDsn: ParsedDsn | null;
+  declare private endpointUrl: string | null;
+  declare private transport: Transport | null;
   declare private readonly redactFields: string[];
   declare private readonly allowFields: string[];
   declare private closed: boolean;
   declare private readonly teardowns: Array<() => void>;
 
+  get config(): FrozenClientConfig {
+    this.tryHydrateFromMeta();
+    return this.currentConfig;
+  }
+
   constructor(options: SentraceOptions, scope: Scope) {
     this.closed = false;
     this.teardowns = [];
+    this.boundScope = scope;
 
     const useRails = options.railsIntegration !== false;
     const railsMeta = useRails ? readRailsMeta() : {};
@@ -84,9 +136,11 @@ export class BrowserClient {
       optRelease !== undefined ? optRelease : nullishCoalesce(railsMeta.release, null);
 
     this.options = options;
+    this.hasExplicitEnv = typeof optEnv === "string";
+    this.hasExplicitRelease = optRelease !== undefined;
     this.redactFields = options.redactFields ? [...options.redactFields] : [];
     this.allowFields = options.allowFields ? [...options.allowFields] : [];
-    this.config = Object.freeze({
+    this.currentConfig = Object.freeze({
       enabled: nullishCoalesce(options.enabled, true),
       dsn: nullishCoalesce(resolvedDsn, null),
       environment: resolvedEnv,
@@ -95,13 +149,15 @@ export class BrowserClient {
       maxBreadcrumbs: nullishCoalesce(options.maxBreadcrumbs, 20),
       maxStackFrames: nullishCoalesce(options.maxStackFrames, 50)
     });
+    this.canHydrateFromMeta = useRails && this.currentConfig.enabled && optDsn === undefined;
 
-    scope.trimBreadcrumbs(this.config.maxBreadcrumbs);
+    scope.trimBreadcrumbs(this.currentConfig.maxBreadcrumbs);
     if (railsMeta.requestId && scope.getTag("request_id") === undefined) {
       scope.setTag("request_id", railsMeta.requestId);
     }
 
-    this.parsedDsn = parseDsn(this.config.dsn);
+    const initialParsed = parseDsn(this.currentConfig.dsn);
+    this.parsedDsn = initialParsed ? alignBrowserDsnProtocol(initialParsed) : null;
     this.endpointUrl = this.parsedDsn ? buildEnvelopeEndpoint(this.parsedDsn) : null;
     this.transport =
       this.parsedDsn && this.endpointUrl
@@ -110,10 +166,13 @@ export class BrowserClient {
           : createBrowserTransport(this.endpointUrl)
         : null;
 
+    const self = this;
     if (options.autoInstrumentBrowser !== false) {
       this.teardowns.push(
         installBrowserInstrumentation({
-          endpointUrl: this.endpointUrl,
+          get endpointUrl() {
+            return self.endpointUrl;
+          },
           redactFields: this.redactFields,
           allowFields: this.allowFields,
           onError: (err, meta) => {
@@ -132,7 +191,9 @@ export class BrowserClient {
     if (useRails) {
       this.teardowns.push(
         installRailsTurboInstrumentation({
-          endpointUrl: this.endpointUrl,
+          get endpointUrl() {
+            return self.endpointUrl;
+          },
           redactFields: this.redactFields,
           allowFields: this.allowFields,
           onBreadcrumb: (crumb) => {
@@ -274,7 +335,45 @@ export class BrowserClient {
   }
 
   isEnabled(): boolean {
-    return !this.closed && this.config.enabled && this.parsedDsn !== null && this.transport !== null;
+    this.tryHydrateFromMeta();
+    return !this.closed && this.currentConfig.enabled && this.parsedDsn !== null && this.transport !== null;
+  }
+
+  private tryHydrateFromMeta(): void {
+    if (this.closed || !this.currentConfig.enabled || this.parsedDsn !== null || !this.canHydrateFromMeta) {
+      return;
+    }
+    const meta = readRailsMeta();
+    if (meta.requestId && this.boundScope.getTag("request_id") === undefined) {
+      this.boundScope.setTag("request_id", meta.requestId);
+    }
+    if (!meta.dsn) {
+      return;
+    }
+    const parsed = parseDsn(meta.dsn);
+    if (!parsed) {
+      return;
+    }
+    const aligned = alignBrowserDsnProtocol(parsed);
+    const endpoint = buildEnvelopeEndpoint(aligned);
+    this.parsedDsn = aligned;
+    this.endpointUrl = endpoint;
+    this.transport = this.options.transport
+      ? this.options.transport(aligned, endpoint)
+      : createBrowserTransport(endpoint);
+    this.currentConfig = Object.freeze({
+      enabled: this.currentConfig.enabled,
+      dsn: meta.dsn,
+      environment: this.hasExplicitEnv
+        ? this.currentConfig.environment
+        : nullishCoalesce(meta.environment, this.currentConfig.environment),
+      release: this.hasExplicitRelease
+        ? this.currentConfig.release
+        : nullishCoalesce(meta.release, this.currentConfig.release),
+      sampleRate: this.currentConfig.sampleRate,
+      maxBreadcrumbs: this.currentConfig.maxBreadcrumbs,
+      maxStackFrames: this.currentConfig.maxStackFrames
+    });
   }
 
   async flush(timeout = 2000): Promise<boolean> {

@@ -422,11 +422,21 @@ function createPgPool(databaseUrl        )             {
     );
   }
 
-  return new pgMod.Pool({
+  const pool = new pgMod.Pool({
     connectionString: databaseUrl,
     max: 4,
     connectionTimeoutMillis: 5000
   });
+  if (pool && typeof pool.on === "function") {
+    pool.on("error", (err         ) => {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err                        ).message)
+          : String(err);
+      console.warn("[sentrace] PostgreSQL idle client error:", msg);
+    });
+  }
+  return pool;
 }
 
 async function withPgTransaction   (
@@ -1738,32 +1748,56 @@ async function handleMcpJsonRpc(
   };
 }
 
-let currentState                        = {
-  pool: null,
-  project: null,
-  environment: "production",
-  release: null,
-  publicBaseUrl: null,
-  remoteEnvironments: []
-};
+const SENTRACE_GLOBAL_SERVER_SYM = Symbol.for("sentrace.nextjs.server.v1");
 
-function getConfiguredServerState()                        {
-  return currentState;
-}
-
-function setConfiguredServerState(next                       )       {
-  currentState = next;
-}
-
-function resetConfiguredServerState()       {
-  currentState = {
+function createEmptyConfiguredState()                        {
+  return {
     pool: null,
     project: null,
     environment: "production",
     release: null,
     publicBaseUrl: null,
+    mcp: undefined,
     remoteEnvironments: []
   };
+}
+
+function getGlobalServerRuntimeSlot()                          {
+  const g = (typeof globalThis !== "undefined" ? globalThis : {})                           ;
+  let existing = g[SENTRACE_GLOBAL_SERVER_SYM]                                                ;
+  if (!existing || typeof existing !== "object") {
+    existing = {};
+    g[SENTRACE_GLOBAL_SERVER_SYM] = existing;
+  }
+  if (!existing.currentState) {
+    existing.currentState = createEmptyConfiguredState();
+  }
+  if (existing.pendingConfigureOptions === undefined) {
+    existing.pendingConfigureOptions = null;
+  }
+  if (typeof existing.lastConfigureRetryAt !== "number") {
+    existing.lastConfigureRetryAt = 0;
+  }
+  if (existing.configurePromise === undefined) {
+    existing.configurePromise = null;
+  }
+  return existing                           ;
+}
+
+function getConfiguredServerState()                        {
+  return getGlobalServerRuntimeSlot().currentState;
+}
+
+function setConfiguredServerState(next                       )       {
+  getGlobalServerRuntimeSlot().currentState = next;
+}
+
+function resetConfiguredServerState()       {
+  const slot = getGlobalServerRuntimeSlot();
+  slot.currentState = createEmptyConfiguredState();
+  slot.pendingConfigureOptions = null;
+  slot.lastConfigureRetryAt = 0;
+  slot.configurePromise = null;
 }
 
 function detectServerEnvironment(explicitEnv                )         {
@@ -1883,20 +1917,23 @@ async function initializeSelfHostedRuntime(
   const release = detectServerRelease(options.release);
   const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
   const remoteEnvironments = options.remoteEnvironments ? [...options.remoteEnvironments] : [];
+  const mcp = options.mcp;
+
+  const baseState                        = {
+    pool: null,
+    project: null,
+    environment,
+    release,
+    publicBaseUrl,
+    mcp,
+    remoteEnvironments
+  };
+  setConfiguredServerState(baseState);
 
   const isEdgeRuntime =
     typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
   if (isEdgeRuntime && !options.dsn && !options.pool) {
-    const state                        = {
-      pool: null,
-      project: null,
-      environment,
-      release,
-      publicBaseUrl,
-      remoteEnvironments
-    };
-    setConfiguredServerState(state);
-    return { state, syntheticDsn: null };
+    return { state: baseState, syntheticDsn: null };
   }
 
   const envDbUrl =
@@ -1909,16 +1946,7 @@ async function initializeSelfHostedRuntime(
       : envDbUrl;
 
   if (!options.pool && !databaseUrl) {
-    const state                        = {
-      pool: null,
-      project: null,
-      environment,
-      release,
-      publicBaseUrl,
-      remoteEnvironments
-    };
-    setConfiguredServerState(state);
-    return { state, syntheticDsn: null };
+    return { state: baseState, syntheticDsn: null };
   }
 
   const pool = options.pool ? options.pool : createPgPool(databaseUrl);
@@ -1939,6 +1967,7 @@ async function initializeSelfHostedRuntime(
     environment,
     release,
     publicBaseUrl,
+    mcp,
     remoteEnvironments
   };
   setConfiguredServerState(state);
@@ -1986,15 +2015,88 @@ function extractSentryKey(request         , url     )                {
   return null;
 }
 
+function extractRequestHost(request         , url     )         {
+  const raw = request.headers.get("x-forwarded-host") || request.headers.get("host") || url.host;
+  return raw.split(",")[0] .trim().toLowerCase();
+}
+
+function isMcpRequestAllowed(
+  request         ,
+  url     ,
+  mcpConfig
+)          {
+  if (mcpConfig === false) {
+    return false;
+  }
+  if (mcpConfig && typeof mcpConfig === "object") {
+    if (mcpConfig.enabled === false) {
+      return false;
+    }
+    if (Array.isArray(mcpConfig.allowedHosts)) {
+      const reqHost = extractRequestHost(request, url);
+      const reqHostname = reqHost.split(":")[0] ;
+      let matched = false;
+      for (const allowedRaw of mcpConfig.allowedHosts) {
+        if (typeof allowedRaw !== "string") {
+          continue;
+        }
+        const allowed = allowedRaw.trim().toLowerCase();
+        if (!allowed) {
+          continue;
+        }
+        if (allowed.indexOf(":") !== -1) {
+          if (reqHost === allowed) {
+            matched = true;
+            break;
+          }
+        } else if (reqHost === allowed || reqHostname === allowed) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return false;
+      }
+    }
+    if (typeof mcpConfig.allowRequest === "function") {
+      if (!mcpConfig.allowRequest(request)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function isHttpsOrLoopback(request         , url     )          {
   const proto = (request.headers.get("x-forwarded-proto") || url.protocol.replace(":", "")).toLowerCase();
   if (proto === "https") {
     return true;
   }
-  const host = (request.headers.get("x-forwarded-host") || request.headers.get("host") || url.hostname)
-    .split(":")[0]
-    .toLowerCase();
-  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  const reqHost = extractRequestHost(request, url);
+  const hostnameOnly = reqHost.split(":")[0] ;
+  if (
+    hostnameOnly === "localhost" ||
+    hostnameOnly === "127.0.0.1" ||
+    hostnameOnly === "::1" ||
+    hostnameOnly === "[::1]"
+  ) {
+    return true;
+  }
+
+  const state = getConfiguredServerState();
+  const pubBaseUrl = state.publicBaseUrl || detectPublicBaseUrl();
+  if (pubBaseUrl && /^https:\/\//i.test(pubBaseUrl)) {
+    try {
+      const parsedPub = new URL(pubBaseUrl);
+      if (reqHost === parsedPub.host.toLowerCase()) {
+        return true;
+      }
+    } catch (_err) {
+      // Ignore malformed publicBaseUrl
+    }
+  }
+
+  return false;
 }
 
 function resolveHandlerPool()                    {
@@ -2055,8 +2157,12 @@ async function handleEnvelopePost(request         , projectId        )          
   return jsonResponse({ id: lastId }, 200, corsHeaders(request));
 }
 
-async function handleMcpPost(request         )                    {
-  const url = new URL(request.url);
+async function handleMcpPost(request         , url     )                    {
+  const state = getConfiguredServerState();
+  if (!isMcpRequestAllowed(request, url, state.mcp)) {
+    return new Response(null, { status: 404 });
+  }
+
   if (!isHttpsOrLoopback(request, url)) {
     return jsonResponse({ error: "HTTPS is required for non-local MCP endpoints" }, 403);
   }
@@ -2088,7 +2194,6 @@ async function handleMcpPost(request         )                    {
     );
   }
 
-  const state = getConfiguredServerState();
   const rpcResponse = await handleMcpJsonRpc(
     {
       pool,
@@ -2110,6 +2215,10 @@ const handlers = {
   async GET(request         )                    {
     const url = new URL(request.url);
     if (/\/mcp\/?$/.test(url.pathname)) {
+      const state = getConfiguredServerState();
+      if (!isMcpRequestAllowed(request, url, state.mcp)) {
+        return new Response(null, { status: 404 });
+      }
       return jsonResponse({ error: "Method Not Allowed; use POST for MCP requests" }, 405);
     }
     return jsonResponse({ status: "ok", service: "sentrace" }, 200);
@@ -2122,12 +2231,19 @@ const handlers = {
       return handleEnvelopePost(request, Number(envelopeMatch[1]));
     }
     if (/\/mcp\/?$/.test(url.pathname)) {
-      return handleMcpPost(request);
+      return handleMcpPost(request, url);
     }
     return jsonResponse({ error: "Not Found" }, 404);
   },
 
   async OPTIONS(request         )                    {
+    const url = new URL(request.url);
+    if (/\/mcp\/?$/.test(url.pathname)) {
+      const state = getConfiguredServerState();
+      if (!isMcpRequestAllowed(request, url, state.mcp)) {
+        return new Response(null, { status: 404 });
+      }
+    }
     return new Response(null, { status: 204, headers: corsHeaders(request) });
   }
 };
@@ -2450,7 +2566,7 @@ class ServerClient {
 
     const envelope = serializeEnvelope(finalEvent, this.parsedDsn);
     void this.transport.send(envelope);
-    serverLastRecordedEventId = finalEvent.event_id;
+    getServerClientSlot().serverLastRecordedEventId = finalEvent.event_id;
     return finalEvent.event_id;
   }
 
@@ -2503,69 +2619,89 @@ class ServerClient {
   }
 }
 
-const serverGlobalScope = new Scope();
-const asyncScopeStorage = createAsyncLocalStorage       ();
-let serverFallbackScope               = null;
-let activeServerClient                          ;
-let serverLastRecordedEventId                    ;
+const SENTRACE_SERVER_CLIENT_GLOBAL_SYM = Symbol.for("sentrace.nextjs.server.v1");
+
+function getServerClientSlot()                         {
+  const g = (typeof globalThis !== "undefined" ? globalThis : {})                           ;
+  let slot = g[SENTRACE_SERVER_CLIENT_GLOBAL_SYM]                                               ;
+  if (!slot || typeof slot !== "object") {
+    slot = {};
+    g[SENTRACE_SERVER_CLIENT_GLOBAL_SYM] = slot;
+  }
+  if (!slot.serverGlobalScope) {
+    slot.serverGlobalScope = new Scope();
+  }
+  if (slot.asyncScopeStorage === undefined) {
+    slot.asyncScopeStorage = createAsyncLocalStorage       ();
+  }
+  if (slot.serverFallbackScope === undefined) {
+    slot.serverFallbackScope = null;
+  }
+  return slot                          ;
+}
 
 function getServerCurrentScope()        {
-  if (asyncScopeStorage) {
-    const stored = asyncScopeStorage.getStore();
+  const slot = getServerClientSlot();
+  if (slot.asyncScopeStorage) {
+    const stored = slot.asyncScopeStorage.getStore();
     if (stored) {
       return stored;
     }
   }
-  if (serverFallbackScope) {
-    return serverFallbackScope;
+  if (slot.serverFallbackScope) {
+    return slot.serverFallbackScope;
   }
-  return serverGlobalScope;
+  return slot.serverGlobalScope;
 }
 
 function getServerGlobalScope()        {
-  return serverGlobalScope;
+  return getServerClientSlot().serverGlobalScope;
 }
 
 function getServerClient()                           {
-  return activeServerClient;
+  return getServerClientSlot().activeServerClient;
 }
 
 function serverInit(options                  = {})                           {
-  activeServerClient = new ServerClient(options, serverGlobalScope);
-  return activeServerClient.config;
+  const slot = getServerClientSlot();
+  slot.activeServerClient = new ServerClient(options, slot.serverGlobalScope);
+  return slot.activeServerClient.config;
 }
 
 function serverIsInitialized()          {
-  return activeServerClient !== undefined;
+  return getServerClientSlot().activeServerClient !== undefined;
 }
 
 function serverIsEnabled()          {
-  return activeServerClient ? activeServerClient.isEnabled() : false;
+  const client = getServerClientSlot().activeServerClient;
+  return client ? client.isEnabled() : false;
 }
 
 function serverLastEventId()                     {
-  return serverLastRecordedEventId;
+  return getServerClientSlot().serverLastRecordedEventId;
 }
 
 function serverWithScope   (callback                     )    {
+  const slot = getServerClientSlot();
   const scoped = getServerCurrentScope().clone();
-  if (asyncScopeStorage) {
-    return asyncScopeStorage.run(scoped, () => callback(scoped));
+  if (slot.asyncScopeStorage) {
+    return slot.asyncScopeStorage.run(scoped, () => callback(scoped));
   }
-  const previous = serverFallbackScope;
-  serverFallbackScope = scoped;
+  const previous = slot.serverFallbackScope;
+  slot.serverFallbackScope = scoped;
   try {
     return callback(scoped);
   } finally {
-    serverFallbackScope = previous;
+    slot.serverFallbackScope = previous;
   }
 }
 
 function serverCaptureException(error         , captureContext                 )         {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return "";
   }
-  return activeServerClient.captureException(error, getServerCurrentScope(), captureContext);
+  return client.captureException(error, getServerCurrentScope(), captureContext);
 }
 
 function serverCaptureMessage(
@@ -2573,10 +2709,11 @@ function serverCaptureMessage(
   levelOrContext                                 ,
   maybeContext
 )         {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return "";
   }
-  return activeServerClient.captureMessage(
+  return client.captureMessage(
     message,
     getServerCurrentScope(),
     levelOrContext,
@@ -2585,17 +2722,19 @@ function serverCaptureMessage(
 }
 
 function serverCaptureEvent(partialEvent                      , hint                  )         {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return "";
   }
-  return activeServerClient.captureEvent(partialEvent, getServerCurrentScope(), hint);
+  return client.captureEvent(partialEvent, getServerCurrentScope(), hint);
 }
 
 function serverAddBreadcrumb(breadcrumb            )       {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return;
   }
-  activeServerClient.recordBreadcrumb(breadcrumb, getServerCurrentScope());
+  client.recordBreadcrumb(breadcrumb, getServerCurrentScope());
 }
 
 function serverSetTag(key        , value                           )       {
@@ -2623,31 +2762,31 @@ function serverSetExtras(extras                         )       {
 }
 
 function serverFlush(timeout = 2000)                   {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return Promise.resolve(true);
   }
-  return activeServerClient.flush(timeout);
+  return client.flush(timeout);
 }
 
 async function serverClose(timeout = 2000)                   {
-  if (!activeServerClient) {
+  const slot = getServerClientSlot();
+  if (!slot.activeServerClient) {
     return true;
   }
-  const flushed = await activeServerClient.close(timeout);
-  activeServerClient = undefined;
-  serverLastRecordedEventId = undefined;
+  const flushed = await slot.activeServerClient.close(timeout);
+  slot.activeServerClient = undefined;
+  slot.serverLastRecordedEventId = undefined;
   return flushed;
 }
 
 function resetServerClient()       {
-  activeServerClient = undefined;
-  serverLastRecordedEventId = undefined;
-  serverFallbackScope = null;
-  serverGlobalScope.clear();
+  const slot = getServerClientSlot();
+  slot.activeServerClient = undefined;
+  slot.serverLastRecordedEventId = undefined;
+  slot.serverFallbackScope = null;
+  slot.serverGlobalScope.clear();
 }
-
-let pendingConfigureOptions                                  = null;
-let lastConfigureRetryAt = 0;
 
 function unwrapDefaultExport   (mod                     , checkKey         )    {
   if (
@@ -2746,10 +2885,20 @@ function withErrorBoundary                                   (
 async function configure(
   options                           = {}
 )                                         {
+  const slot = getGlobalServerRuntimeSlot();
   const isEdgeRuntime =
     typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
   if (isEdgeRuntime && !options.dsn && !options.pool) {
-    pendingConfigureOptions = null;
+    slot.pendingConfigureOptions = null;
+    setConfiguredServerState({
+      pool: null,
+      project: null,
+      environment: detectServerEnvironment(options.environment),
+      release: detectServerRelease(options.release),
+      publicBaseUrl: detectPublicBaseUrl(options.publicBaseUrl),
+      mcp: options.mcp,
+      remoteEnvironments: options.remoteEnvironments ? [...options.remoteEnvironments] : []
+    });
     return serverInit({
       ...options,
       dsn: null,
@@ -2757,65 +2906,81 @@ async function configure(
     });
   }
 
-  try {
-    const { state, syntheticDsn, transportFactory } = await initializeSelfHostedRuntime(options);
-    pendingConfigureOptions = null;
-    if (syntheticDsn && transportFactory) {
+  const runConfigure = async ()                                         => {
+    try {
+      const { state, syntheticDsn, transportFactory } = await initializeSelfHostedRuntime(options);
+      slot.pendingConfigureOptions = null;
+      if (syntheticDsn && transportFactory) {
+        return serverInit({
+          ...options,
+          dsn: syntheticDsn,
+          environment: state.environment,
+          release: state.release !== null ? state.release : undefined,
+          transport: transportFactory
+        });
+      }
       return serverInit({
         ...options,
-        dsn: syntheticDsn,
         environment: state.environment,
-        release: state.release !== null ? state.release : undefined,
-        transport: transportFactory
+        release: state.release !== null ? state.release : undefined
+      });
+    } catch (err) {
+      if (options.strict === true) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`[sentrace] Failed to initialize self-hosted PostgreSQL runtime (fail-open): ${msg}`);
+      slot.pendingConfigureOptions = options;
+      slot.lastConfigureRetryAt = Date.now();
+      return serverInit({
+        ...options,
+        dsn: null,
+        enabled: false
       });
     }
-    return serverInit({
-      ...options,
-      environment: state.environment,
-      release: state.release !== null ? options.release : undefined
-    });
-  } catch (err) {
-    if (options.strict === true) {
-      throw err;
+  };
+
+  const inFlight = runConfigure();
+  slot.configurePromise = inFlight;
+  try {
+    return await inFlight;
+  } finally {
+    if (slot.configurePromise === inFlight) {
+      slot.configurePromise = null;
     }
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[sentrace] Failed to initialize self-hosted PostgreSQL runtime (fail-open): ${msg}`);
-    pendingConfigureOptions = options;
-    lastConfigureRetryAt = Date.now();
-    return serverInit({
-      ...options,
-      dsn: null,
-      enabled: false
-    });
   }
 }
 
 async function ensureConfiguredRetry()                {
-  if (!pendingConfigureOptions) {
+  const slot = getGlobalServerRuntimeSlot();
+  if (slot.configurePromise) {
+    try {
+      await slot.configurePromise;
+    } catch (_err) {
+      // Ignore failed concurrent configure
+    }
+    return;
+  }
+  if (!slot.pendingConfigureOptions) {
     return;
   }
   const client = getServerClient();
   if (client && client.isEnabled()) {
-    pendingConfigureOptions = null;
+    slot.pendingConfigureOptions = null;
     return;
   }
   const now = Date.now();
-  if (now - lastConfigureRetryAt < 5000) {
+  if (now - slot.lastConfigureRetryAt < 5000) {
     return;
   }
-  lastConfigureRetryAt = now;
-  const opts = pendingConfigureOptions;
+  slot.lastConfigureRetryAt = now;
+  const opts = slot.pendingConfigureOptions;
   await configure(opts);
 }
 
 async function SentraceMetaTags(
   props                        = {}
 )                                    {
-  const state = getConfiguredServerState();
-  if (!state.project) {
-    return null;
-  }
-
   let hdrs              = props.headers;
   if (!hdrs) {
     let nextHeadersMod                                     = null;
@@ -2827,10 +2992,23 @@ async function SentraceMetaTags(
     if (nextHeadersMod && typeof nextHeadersMod.headers === "function") {
       try {
         hdrs = (await nextHeadersMod.headers())                          ;
-      } catch (_callErr) {
-        // Not inside a Next.js request context
+      } catch (callErr) {
+        if (
+          callErr &&
+          typeof callErr === "object" &&
+          (callErr                        ).digest === "DYNAMIC_SERVER_USAGE"
+        ) {
+          throw callErr;
+        }
+        // Outside a Next.js request context
       }
     }
+  }
+
+  await ensureConfiguredRetry();
+  const state = getConfiguredServerState();
+  if (!state.project) {
+    return null;
   }
 
   const readHdr = (name        )                     => {
@@ -2946,6 +3124,7 @@ function reportError(error         , context                     = {})         {
   try {
     const client = getServerClient();
     if (!client || !client.isEnabled()) {
+      void ensureConfiguredRetry();
       return "";
     }
     if (!context.captureControlFlowErrors && isNextControlFlowError(error)) {

@@ -294,7 +294,7 @@ export class ServerClient {
 
     const envelope = serializeEnvelope(finalEvent, this.parsedDsn);
     void this.transport.send(envelope);
-    serverLastRecordedEventId = finalEvent.event_id;
+    getServerClientSlot().serverLastRecordedEventId = finalEvent.event_id;
     return finalEvent.event_id;
   }
 
@@ -347,69 +347,97 @@ export class ServerClient {
   }
 }
 
-const serverGlobalScope = new Scope();
-const asyncScopeStorage = createAsyncLocalStorage<Scope>();
-let serverFallbackScope: Scope | null = null;
-let activeServerClient: ServerClient | undefined;
-let serverLastRecordedEventId: string | undefined;
+interface GlobalServerClientSlot {
+  serverGlobalScope: Scope;
+  asyncScopeStorage: AsyncLocalStorageLike<Scope> | null;
+  serverFallbackScope: Scope | null;
+  activeServerClient: ServerClient | undefined;
+  serverLastRecordedEventId: string | undefined;
+}
+
+const SENTRACE_SERVER_CLIENT_GLOBAL_SYM = Symbol.for("sentrace.nextjs.server.v1");
+
+function getServerClientSlot(): GlobalServerClientSlot {
+  const g = (typeof globalThis !== "undefined" ? globalThis : {}) as Record<symbol, unknown>;
+  let slot = g[SENTRACE_SERVER_CLIENT_GLOBAL_SYM] as Partial<GlobalServerClientSlot> | undefined;
+  if (!slot || typeof slot !== "object") {
+    slot = {};
+    g[SENTRACE_SERVER_CLIENT_GLOBAL_SYM] = slot;
+  }
+  if (!slot.serverGlobalScope) {
+    slot.serverGlobalScope = new Scope();
+  }
+  if (slot.asyncScopeStorage === undefined) {
+    slot.asyncScopeStorage = createAsyncLocalStorage<Scope>();
+  }
+  if (slot.serverFallbackScope === undefined) {
+    slot.serverFallbackScope = null;
+  }
+  return slot as GlobalServerClientSlot;
+}
 
 export function getServerCurrentScope(): Scope {
-  if (asyncScopeStorage) {
-    const stored = asyncScopeStorage.getStore();
+  const slot = getServerClientSlot();
+  if (slot.asyncScopeStorage) {
+    const stored = slot.asyncScopeStorage.getStore();
     if (stored) {
       return stored;
     }
   }
-  if (serverFallbackScope) {
-    return serverFallbackScope;
+  if (slot.serverFallbackScope) {
+    return slot.serverFallbackScope;
   }
-  return serverGlobalScope;
+  return slot.serverGlobalScope;
 }
 
 export function getServerGlobalScope(): Scope {
-  return serverGlobalScope;
+  return getServerClientSlot().serverGlobalScope;
 }
 
 export function getServerClient(): ServerClient | undefined {
-  return activeServerClient;
+  return getServerClientSlot().activeServerClient;
 }
 
 export function serverInit(options: SentraceOptions = {}): ServerFrozenClientConfig {
-  activeServerClient = new ServerClient(options, serverGlobalScope);
-  return activeServerClient.config;
+  const slot = getServerClientSlot();
+  slot.activeServerClient = new ServerClient(options, slot.serverGlobalScope);
+  return slot.activeServerClient.config;
 }
 
 export function serverIsInitialized(): boolean {
-  return activeServerClient !== undefined;
+  return getServerClientSlot().activeServerClient !== undefined;
 }
 
 export function serverIsEnabled(): boolean {
-  return activeServerClient ? activeServerClient.isEnabled() : false;
+  const client = getServerClientSlot().activeServerClient;
+  return client ? client.isEnabled() : false;
 }
 
 export function serverLastEventId(): string | undefined {
-  return serverLastRecordedEventId;
+  return getServerClientSlot().serverLastRecordedEventId;
 }
 
 export function serverWithScope<T>(callback: (scope: Scope) => T): T {
+  const slot = getServerClientSlot();
   const scoped = getServerCurrentScope().clone();
-  if (asyncScopeStorage) {
-    return asyncScopeStorage.run(scoped, () => callback(scoped));
+  if (slot.asyncScopeStorage) {
+    return slot.asyncScopeStorage.run(scoped, () => callback(scoped));
   }
-  const previous = serverFallbackScope;
-  serverFallbackScope = scoped;
+  const previous = slot.serverFallbackScope;
+  slot.serverFallbackScope = scoped;
   try {
     return callback(scoped);
   } finally {
-    serverFallbackScope = previous;
+    slot.serverFallbackScope = previous;
   }
 }
 
 export function serverCaptureException(error: unknown, captureContext?: CaptureContext): string {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return "";
   }
-  return activeServerClient.captureException(error, getServerCurrentScope(), captureContext);
+  return client.captureException(error, getServerCurrentScope(), captureContext);
 }
 
 export function serverCaptureMessage(
@@ -417,10 +445,11 @@ export function serverCaptureMessage(
   levelOrContext?: SeverityLevel | CaptureContext,
   maybeContext?: CaptureContext
 ): string {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return "";
   }
-  return activeServerClient.captureMessage(
+  return client.captureMessage(
     message,
     getServerCurrentScope(),
     levelOrContext,
@@ -429,17 +458,19 @@ export function serverCaptureMessage(
 }
 
 export function serverCaptureEvent(partialEvent: Partial<SentryEvent>, hint?: SentryEventHint): string {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return "";
   }
-  return activeServerClient.captureEvent(partialEvent, getServerCurrentScope(), hint);
+  return client.captureEvent(partialEvent, getServerCurrentScope(), hint);
 }
 
 export function serverAddBreadcrumb(breadcrumb: Breadcrumb): void {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return;
   }
-  activeServerClient.recordBreadcrumb(breadcrumb, getServerCurrentScope());
+  client.recordBreadcrumb(breadcrumb, getServerCurrentScope());
 }
 
 export function serverSetTag(key: string, value: string | number | boolean): void {
@@ -467,25 +498,28 @@ export function serverSetExtras(extras: Record<string, unknown>): void {
 }
 
 export function serverFlush(timeout = 2000): Promise<boolean> {
-  if (!activeServerClient) {
+  const client = getServerClientSlot().activeServerClient;
+  if (!client) {
     return Promise.resolve(true);
   }
-  return activeServerClient.flush(timeout);
+  return client.flush(timeout);
 }
 
 export async function serverClose(timeout = 2000): Promise<boolean> {
-  if (!activeServerClient) {
+  const slot = getServerClientSlot();
+  if (!slot.activeServerClient) {
     return true;
   }
-  const flushed = await activeServerClient.close(timeout);
-  activeServerClient = undefined;
-  serverLastRecordedEventId = undefined;
+  const flushed = await slot.activeServerClient.close(timeout);
+  slot.activeServerClient = undefined;
+  slot.serverLastRecordedEventId = undefined;
   return flushed;
 }
 
 export function resetServerClient(): void {
-  activeServerClient = undefined;
-  serverLastRecordedEventId = undefined;
-  serverFallbackScope = null;
-  serverGlobalScope.clear();
+  const slot = getServerClientSlot();
+  slot.activeServerClient = undefined;
+  slot.serverLastRecordedEventId = undefined;
+  slot.serverFallbackScope = null;
+  slot.serverGlobalScope.clear();
 }

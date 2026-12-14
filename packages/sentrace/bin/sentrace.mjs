@@ -37,7 +37,13 @@ function requirePool() {
     console.error("Error: 'pg' package is required. Install it with `npm install pg` or `pnpm add pg`.");
     process.exit(1);
   }
-  return new pg.Pool({ connectionString: dbUrl });
+  const pool = new pg.Pool({ connectionString: dbUrl, max: 4, connectionTimeoutMillis: 5000 });
+  if (typeof pool.on === "function") {
+    pool.on("error", (err) => {
+      console.warn("[sentrace] PostgreSQL idle client error:", err && err.message ? err.message : err);
+    });
+  }
+  return pool;
 }
 
 export async function runStdioMcp(pool) {

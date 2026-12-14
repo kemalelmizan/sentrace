@@ -10,6 +10,12 @@ import type { RemoteEnvironmentConfig } from "./mcp.ts";
 import { ensureSchema } from "./schema.ts";
 import type { PgPoolLike } from "./schema.ts";
 
+export interface McpEndpointOptions {
+  enabled?: boolean;
+  allowedHosts?: string[];
+  allowRequest?: (request: Request) => boolean;
+}
+
 export interface SentraceConfigureOptions extends SentraceOptions {
   projectSlug?: string;
   projectName?: string;
@@ -18,6 +24,7 @@ export interface SentraceConfigureOptions extends SentraceOptions {
   autoMigrate?: boolean;
   publicBaseUrl?: string;
   strict?: boolean;
+  mcp?: boolean | McpEndpointOptions;
   remoteEnvironments?: RemoteEnvironmentConfig[];
 }
 
@@ -27,35 +34,67 @@ export interface ConfiguredServerState {
   environment: string;
   release: string | null;
   publicBaseUrl: string | null;
+  mcp?: boolean | McpEndpointOptions;
   remoteEnvironments: RemoteEnvironmentConfig[];
 }
 
-let currentState: ConfiguredServerState = {
-  pool: null,
-  project: null,
-  environment: "production",
-  release: null,
-  publicBaseUrl: null,
-  remoteEnvironments: []
-};
-
-export function getConfiguredServerState(): ConfiguredServerState {
-  return currentState;
+export interface GlobalServerRuntimeSlot {
+  currentState: ConfiguredServerState;
+  pendingConfigureOptions: SentraceConfigureOptions | null;
+  lastConfigureRetryAt: number;
+  configurePromise: Promise<unknown> | null;
 }
 
-export function setConfiguredServerState(next: ConfiguredServerState): void {
-  currentState = next;
-}
+const SENTRACE_GLOBAL_SERVER_SYM = Symbol.for("sentrace.nextjs.server.v1");
 
-export function resetConfiguredServerState(): void {
-  currentState = {
+function createEmptyConfiguredState(): ConfiguredServerState {
+  return {
     pool: null,
     project: null,
     environment: "production",
     release: null,
     publicBaseUrl: null,
+    mcp: undefined,
     remoteEnvironments: []
   };
+}
+
+export function getGlobalServerRuntimeSlot(): GlobalServerRuntimeSlot {
+  const g = (typeof globalThis !== "undefined" ? globalThis : {}) as Record<symbol, unknown>;
+  let existing = g[SENTRACE_GLOBAL_SERVER_SYM] as Partial<GlobalServerRuntimeSlot> | undefined;
+  if (!existing || typeof existing !== "object") {
+    existing = {};
+    g[SENTRACE_GLOBAL_SERVER_SYM] = existing;
+  }
+  if (!existing.currentState) {
+    existing.currentState = createEmptyConfiguredState();
+  }
+  if (existing.pendingConfigureOptions === undefined) {
+    existing.pendingConfigureOptions = null;
+  }
+  if (typeof existing.lastConfigureRetryAt !== "number") {
+    existing.lastConfigureRetryAt = 0;
+  }
+  if (existing.configurePromise === undefined) {
+    existing.configurePromise = null;
+  }
+  return existing as GlobalServerRuntimeSlot;
+}
+
+export function getConfiguredServerState(): ConfiguredServerState {
+  return getGlobalServerRuntimeSlot().currentState;
+}
+
+export function setConfiguredServerState(next: ConfiguredServerState): void {
+  getGlobalServerRuntimeSlot().currentState = next;
+}
+
+export function resetConfiguredServerState(): void {
+  const slot = getGlobalServerRuntimeSlot();
+  slot.currentState = createEmptyConfiguredState();
+  slot.pendingConfigureOptions = null;
+  slot.lastConfigureRetryAt = 0;
+  slot.configurePromise = null;
 }
 
 export function detectServerEnvironment(explicitEnv?: string | null): string {
@@ -177,20 +216,23 @@ export async function initializeSelfHostedRuntime(
   const release = detectServerRelease(options.release);
   const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
   const remoteEnvironments = options.remoteEnvironments ? [...options.remoteEnvironments] : [];
+  const mcp = options.mcp;
+
+  const baseState: ConfiguredServerState = {
+    pool: null,
+    project: null,
+    environment,
+    release,
+    publicBaseUrl,
+    mcp,
+    remoteEnvironments
+  };
+  setConfiguredServerState(baseState);
 
   const isEdgeRuntime =
     typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
   if (isEdgeRuntime && !options.dsn && !options.pool) {
-    const state: ConfiguredServerState = {
-      pool: null,
-      project: null,
-      environment,
-      release,
-      publicBaseUrl,
-      remoteEnvironments
-    };
-    setConfiguredServerState(state);
-    return { state, syntheticDsn: null };
+    return { state: baseState, syntheticDsn: null };
   }
 
   const envDbUrl =
@@ -203,16 +245,7 @@ export async function initializeSelfHostedRuntime(
       : envDbUrl;
 
   if (!options.pool && !databaseUrl) {
-    const state: ConfiguredServerState = {
-      pool: null,
-      project: null,
-      environment,
-      release,
-      publicBaseUrl,
-      remoteEnvironments
-    };
-    setConfiguredServerState(state);
-    return { state, syntheticDsn: null };
+    return { state: baseState, syntheticDsn: null };
   }
 
   const pool = options.pool ? options.pool : createPgPool(databaseUrl);
@@ -233,6 +266,7 @@ export async function initializeSelfHostedRuntime(
     environment,
     release,
     publicBaseUrl,
+    mcp,
     remoteEnvironments
   };
   setConfiguredServerState(state);

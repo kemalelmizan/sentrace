@@ -419,11 +419,21 @@ function createPgPool(databaseUrl        )             {
     );
   }
 
-  return new pgMod.Pool({
+  const pool = new pgMod.Pool({
     connectionString: databaseUrl,
     max: 4,
     connectionTimeoutMillis: 5000
   });
+  if (pool && typeof pool.on === "function") {
+    pool.on("error", (err         ) => {
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err                        ).message)
+          : String(err);
+      console.warn("[sentrace] PostgreSQL idle client error:", msg);
+    });
+  }
+  return pool;
 }
 
 async function withPgTransaction   (
@@ -1735,32 +1745,56 @@ async function handleMcpJsonRpc(
   };
 }
 
-let currentState                        = {
-  pool: null,
-  project: null,
-  environment: "production",
-  release: null,
-  publicBaseUrl: null,
-  remoteEnvironments: []
-};
+const SENTRACE_GLOBAL_SERVER_SYM = Symbol.for("sentrace.nextjs.server.v1");
 
-function getConfiguredServerState()                        {
-  return currentState;
-}
-
-function setConfiguredServerState(next                       )       {
-  currentState = next;
-}
-
-function resetConfiguredServerState()       {
-  currentState = {
+function createEmptyConfiguredState()                        {
+  return {
     pool: null,
     project: null,
     environment: "production",
     release: null,
     publicBaseUrl: null,
+    mcp: undefined,
     remoteEnvironments: []
   };
+}
+
+function getGlobalServerRuntimeSlot()                          {
+  const g = (typeof globalThis !== "undefined" ? globalThis : {})                           ;
+  let existing = g[SENTRACE_GLOBAL_SERVER_SYM]                                                ;
+  if (!existing || typeof existing !== "object") {
+    existing = {};
+    g[SENTRACE_GLOBAL_SERVER_SYM] = existing;
+  }
+  if (!existing.currentState) {
+    existing.currentState = createEmptyConfiguredState();
+  }
+  if (existing.pendingConfigureOptions === undefined) {
+    existing.pendingConfigureOptions = null;
+  }
+  if (typeof existing.lastConfigureRetryAt !== "number") {
+    existing.lastConfigureRetryAt = 0;
+  }
+  if (existing.configurePromise === undefined) {
+    existing.configurePromise = null;
+  }
+  return existing                           ;
+}
+
+function getConfiguredServerState()                        {
+  return getGlobalServerRuntimeSlot().currentState;
+}
+
+function setConfiguredServerState(next                       )       {
+  getGlobalServerRuntimeSlot().currentState = next;
+}
+
+function resetConfiguredServerState()       {
+  const slot = getGlobalServerRuntimeSlot();
+  slot.currentState = createEmptyConfiguredState();
+  slot.pendingConfigureOptions = null;
+  slot.lastConfigureRetryAt = 0;
+  slot.configurePromise = null;
 }
 
 function detectServerEnvironment(explicitEnv                )         {
@@ -1880,20 +1914,23 @@ async function initializeSelfHostedRuntime(
   const release = detectServerRelease(options.release);
   const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
   const remoteEnvironments = options.remoteEnvironments ? [...options.remoteEnvironments] : [];
+  const mcp = options.mcp;
+
+  const baseState                        = {
+    pool: null,
+    project: null,
+    environment,
+    release,
+    publicBaseUrl,
+    mcp,
+    remoteEnvironments
+  };
+  setConfiguredServerState(baseState);
 
   const isEdgeRuntime =
     typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
   if (isEdgeRuntime && !options.dsn && !options.pool) {
-    const state                        = {
-      pool: null,
-      project: null,
-      environment,
-      release,
-      publicBaseUrl,
-      remoteEnvironments
-    };
-    setConfiguredServerState(state);
-    return { state, syntheticDsn: null };
+    return { state: baseState, syntheticDsn: null };
   }
 
   const envDbUrl =
@@ -1906,16 +1943,7 @@ async function initializeSelfHostedRuntime(
       : envDbUrl;
 
   if (!options.pool && !databaseUrl) {
-    const state                        = {
-      pool: null,
-      project: null,
-      environment,
-      release,
-      publicBaseUrl,
-      remoteEnvironments
-    };
-    setConfiguredServerState(state);
-    return { state, syntheticDsn: null };
+    return { state: baseState, syntheticDsn: null };
   }
 
   const pool = options.pool ? options.pool : createPgPool(databaseUrl);
@@ -1936,6 +1964,7 @@ async function initializeSelfHostedRuntime(
     environment,
     release,
     publicBaseUrl,
+    mcp,
     remoteEnvironments
   };
   setConfiguredServerState(state);

@@ -909,6 +909,12 @@ export interface SentraceMetaTagsProps {
   headers?: HeaderInput;
 }
 
+export interface McpEndpointOptions {
+  enabled?: boolean;
+  allowedHosts?: string[];
+  allowRequest?: (request: Request) => boolean;
+}
+
 export interface SentraceConfigureOptions extends SentraceOptions {
   projectSlug?: string;
   projectName?: string;
@@ -917,6 +923,7 @@ export interface SentraceConfigureOptions extends SentraceOptions {
   autoMigrate?: boolean;
   publicBaseUrl?: string;
   strict?: boolean;
+  mcp?: boolean | McpEndpointOptions;
   remoteEnvironments?: Array<{ name: string; url: string; token?: string }>;
 }
 

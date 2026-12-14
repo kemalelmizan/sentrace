@@ -570,3 +570,180 @@ test("nextjs.server imports without react installed, configure() fails open + gu
   SentraceNoReact.resetServerClient();
   SentraceNoReact.resetConfiguredServerState();
 });
+
+test("Cross-bundle globalThis singleton shares state across separate server chunks, SentraceMetaTags calls headers() before project check, pg.Pool handles idle errors, and mcp.allowedHosts + WAF HTTPS trust work", async () => {
+  const harness = createSelfHostedHarness();
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(harness.tmpDir);
+    fs.writeFileSync(path.join(harness.tmpDir, "package.json"), JSON.stringify({ name: "host-app", private: true }));
+
+    // Install mock next/headers and mock pg with EventEmitter Pool in host node_modules
+    const nextHeadersDir = path.join(harness.tmpDir, "node_modules/next");
+    fs.mkdirSync(nextHeadersDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nextHeadersDir, "package.json"),
+      JSON.stringify({
+        name: "next",
+        version: "16.3.6",
+        exports: { "./headers": "./headers.js" }
+      })
+    );
+    fs.writeFileSync(
+      path.join(nextHeadersDir, "headers.js"),
+      `"use strict";
+module.exports = {
+  headers: async function() {
+    globalThis.__nextHeadersCallCount = (globalThis.__nextHeadersCallCount || 0) + 1;
+    if (globalThis.__throwDynamicServerUsage) {
+      var err = new Error("Dynamic server usage: headers");
+      err.digest = "DYNAMIC_SERVER_USAGE";
+      throw err;
+    }
+    return new Headers({ host: "admin.idcard.example.com", "x-forwarded-proto": "https" });
+  }
+};
+`
+    );
+
+    const pgMockDir = path.join(harness.tmpDir, "node_modules/pg");
+    fs.mkdirSync(pgMockDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pgMockDir, "package.json"),
+      JSON.stringify({ name: "pg", version: "8.22.0", main: "./index.js" })
+    );
+    fs.writeFileSync(
+      path.join(pgMockDir, "index.js"),
+      `"use strict";
+const { EventEmitter } = require("node:events");
+class MockPgPool extends EventEmitter {
+  constructor(opts) {
+    super();
+    this.opts = opts;
+    globalThis.__lastCreatedPgPool = this;
+  }
+  async query() { return { rows: [] }; }
+  async end() {}
+}
+module.exports = { Pool: MockPgPool };
+`
+    );
+
+    // Load TWO separate bundle instances: ESM (.mjs) = instrumentation.js, CJS (.cjs) = SSR chunk
+    const { createRequire } = await import("node:module");
+    const req = createRequire(path.join(harness.tmpDir, "package.json"));
+    const BundleInstrumentation = await import(
+      pathToFileURL(path.join(harness.pkgDir, "dist/nextjs.server.mjs")).href
+    );
+    const BundleSsrChunk = req(path.join(harness.pkgDir, "dist/nextjs.server.cjs"));
+    const ServerEngine = req(path.join(harness.pkgDir, "dist/server-engine.cjs"));
+
+    BundleInstrumentation.resetServerClient();
+    BundleInstrumentation.resetConfiguredServerState();
+
+    // A. Verify SentraceMetaTags calls headers() BEFORE checking state.project (even when unconfigured at build time)
+    globalThis.__nextHeadersCallCount = 0;
+    globalThis.__throwDynamicServerUsage = true;
+    await assert.rejects(
+      () => BundleSsrChunk.SentraceMetaTags(),
+      (err) => err && err.digest === "DYNAMIC_SERVER_USAGE"
+    );
+    assert.equal(globalThis.__nextHeadersCallCount, 1);
+    globalThis.__throwDynamicServerUsage = false;
+
+    // B. Verify createPgPool attaches an 'error' listener so idle RDS drops don't crash Node
+    const pgPool = ServerEngine.createPgPool("postgres://localhost:5432/test");
+    const idleWarns = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => idleWarns.push(args.join(" "));
+    try {
+      pgPool.emit("error", new Error("terminating connection due to administrator command"));
+      assert.equal(idleWarns.length, 1);
+      assert.ok(idleWarns[0].includes("PostgreSQL idle client error"));
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // C. Configure in BundleInstrumentation (.mjs), verify state + client + MCP guard in BundleSsrChunk (.cjs)
+    const mockPool = createMockPgPool();
+    await BundleInstrumentation.configure({
+      projectSlug: "idcard",
+      pool: mockPool,
+      autoMigrate: true,
+      publicBaseUrl: "https://admin.idcard.example.com",
+      mcp: {
+        allowedHosts: ["admin.idcard.example.com"]
+      }
+    });
+
+    assert.ok(globalThis[Symbol.for("sentrace.nextjs.server.v1")]);
+    assert.equal(BundleSsrChunk.isEnabled(), true);
+
+    // Cross-bundle <SentraceMetaTags /> sees project configured in BundleInstrumentation
+    const metaEl = await BundleSsrChunk.SentraceMetaTags();
+    assert.ok(metaEl);
+    assert.equal(
+      metaEl.props.children[0].props.content,
+      `https://${mockPool.projectKeys[0].public_key}@admin.idcard.example.com/sentrace/1`
+    );
+
+    // Cross-bundle reportError writes in-process to mockPool
+    const repId = BundleSsrChunk.reportError(new Error("SSR action error"), {
+      surface: "admin_action"
+    });
+    assert.ok(repId);
+    await BundleSsrChunk.flush(1000);
+    assert.equal(mockPool.events.length, 1);
+
+    // D. mcp.allowedHosts returns 404 across GET / POST / OPTIONS on non-allowed public host,
+    //    while still allowing browser envelope ingestion on the public host!
+    for (const method of ["GET", "POST", "OPTIONS"]) {
+      const res = await BundleSsrChunk.handlers[method](
+        new Request("https://public.idcard.example.com/sentrace/mcp", { method })
+      );
+      assert.equal(res.status, 404, `Expected 404 for ${method} /sentrace/mcp on public host`);
+    }
+
+    const publicEnvRes = await BundleSsrChunk.handlers.POST(
+      new Request(
+        `https://public.idcard.example.com/sentrace/api/1/envelope?sentry_key=${mockPool.projectKeys[0].public_key}`,
+        {
+          method: "POST",
+          body: [
+            JSON.stringify({ sent_at: new Date().toISOString() }),
+            JSON.stringify({ type: "event" }),
+            JSON.stringify({ event_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", message: "Public browser error" })
+          ].join("\n")
+        }
+      )
+    );
+    assert.equal(publicEnvRes.status, 200);
+
+    // E. WAF HTTPS trust: plain http:// request with x-forwarded-proto: http succeeds on admin.idcard.example.com
+    //    because state.publicBaseUrl is https://admin.idcard.example.com
+    const { rawToken } = await BundleInstrumentation.issueMcpToken(mockPool, { name: "waf-test" });
+    const wafMcpRes = await BundleSsrChunk.handlers.POST(
+      new Request("http://admin.idcard.example.com/sentrace/mcp", {
+        method: "POST",
+        headers: {
+          host: "admin.idcard.example.com",
+          "x-forwarded-proto": "http",
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${rawToken}`
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+      })
+    );
+    assert.equal(wafMcpRes.status, 200);
+
+    BundleSsrChunk.resetServerClient();
+    BundleSsrChunk.resetConfiguredServerState();
+    assert.equal(BundleInstrumentation.isEnabled(), false);
+  } finally {
+    delete globalThis.__nextHeadersCallCount;
+    delete globalThis.__throwDynamicServerUsage;
+    delete globalThis.__lastCreatedPgPool;
+    process.chdir(prevCwd);
+    harness.cleanup();
+  }
+});

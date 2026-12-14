@@ -19,7 +19,12 @@ try {
   process.exit(1);
 }
 
-const pool = new pg.Pool({ connectionString: dbUrl });
+const pool = new pg.Pool({ connectionString: dbUrl, max: 4, connectionTimeoutMillis: 5000 });
+if (typeof pool.on === "function") {
+  pool.on("error", (err) => {
+    console.warn("[sentrace] PostgreSQL idle client error:", err && err.message ? err.message : err);
+  });
+}
 runStdioMcp(pool)
   .then(() => pool.end())
   .catch((err) => {

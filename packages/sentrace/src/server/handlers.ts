@@ -6,7 +6,8 @@ import {
   persistNormalizedEvent
 } from "./ingestion.ts";
 import { authenticateMcpToken, handleMcpJsonRpc } from "./mcp.ts";
-import { getConfiguredServerState } from "./runtime.ts";
+import { detectPublicBaseUrl, getConfiguredServerState } from "./runtime.ts";
+import type { McpEndpointOptions } from "./runtime.ts";
 import type { PgPoolLike } from "./schema.ts";
 
 function jsonResponse(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
@@ -44,15 +45,88 @@ function extractSentryKey(request: Request, url: URL): string | null {
   return null;
 }
 
+function extractRequestHost(request: Request, url: URL): string {
+  const raw = request.headers.get("x-forwarded-host") || request.headers.get("host") || url.host;
+  return raw.split(",")[0]!.trim().toLowerCase();
+}
+
+function isMcpRequestAllowed(
+  request: Request,
+  url: URL,
+  mcpConfig?: boolean | McpEndpointOptions
+): boolean {
+  if (mcpConfig === false) {
+    return false;
+  }
+  if (mcpConfig && typeof mcpConfig === "object") {
+    if (mcpConfig.enabled === false) {
+      return false;
+    }
+    if (Array.isArray(mcpConfig.allowedHosts)) {
+      const reqHost = extractRequestHost(request, url);
+      const reqHostname = reqHost.split(":")[0]!;
+      let matched = false;
+      for (const allowedRaw of mcpConfig.allowedHosts) {
+        if (typeof allowedRaw !== "string") {
+          continue;
+        }
+        const allowed = allowedRaw.trim().toLowerCase();
+        if (!allowed) {
+          continue;
+        }
+        if (allowed.indexOf(":") !== -1) {
+          if (reqHost === allowed) {
+            matched = true;
+            break;
+          }
+        } else if (reqHost === allowed || reqHostname === allowed) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        return false;
+      }
+    }
+    if (typeof mcpConfig.allowRequest === "function") {
+      if (!mcpConfig.allowRequest(request)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function isHttpsOrLoopback(request: Request, url: URL): boolean {
   const proto = (request.headers.get("x-forwarded-proto") || url.protocol.replace(":", "")).toLowerCase();
   if (proto === "https") {
     return true;
   }
-  const host = (request.headers.get("x-forwarded-host") || request.headers.get("host") || url.hostname)
-    .split(":")[0]!
-    .toLowerCase();
-  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  const reqHost = extractRequestHost(request, url);
+  const hostnameOnly = reqHost.split(":")[0]!;
+  if (
+    hostnameOnly === "localhost" ||
+    hostnameOnly === "127.0.0.1" ||
+    hostnameOnly === "::1" ||
+    hostnameOnly === "[::1]"
+  ) {
+    return true;
+  }
+
+  const state = getConfiguredServerState();
+  const pubBaseUrl = state.publicBaseUrl || detectPublicBaseUrl();
+  if (pubBaseUrl && /^https:\/\//i.test(pubBaseUrl)) {
+    try {
+      const parsedPub = new URL(pubBaseUrl);
+      if (reqHost === parsedPub.host.toLowerCase()) {
+        return true;
+      }
+    } catch (_err) {
+      // Ignore malformed publicBaseUrl
+    }
+  }
+
+  return false;
 }
 
 function resolveHandlerPool(): PgPoolLike | null {
@@ -113,8 +187,12 @@ async function handleEnvelopePost(request: Request, projectId: number): Promise<
   return jsonResponse({ id: lastId }, 200, corsHeaders(request));
 }
 
-async function handleMcpPost(request: Request): Promise<Response> {
-  const url = new URL(request.url);
+async function handleMcpPost(request: Request, url: URL): Promise<Response> {
+  const state = getConfiguredServerState();
+  if (!isMcpRequestAllowed(request, url, state.mcp)) {
+    return new Response(null, { status: 404 });
+  }
+
   if (!isHttpsOrLoopback(request, url)) {
     return jsonResponse({ error: "HTTPS is required for non-local MCP endpoints" }, 403);
   }
@@ -146,7 +224,6 @@ async function handleMcpPost(request: Request): Promise<Response> {
     );
   }
 
-  const state = getConfiguredServerState();
   const rpcResponse = await handleMcpJsonRpc(
     {
       pool,
@@ -168,6 +245,10 @@ export const handlers = {
   async GET(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (/\/mcp\/?$/.test(url.pathname)) {
+      const state = getConfiguredServerState();
+      if (!isMcpRequestAllowed(request, url, state.mcp)) {
+        return new Response(null, { status: 404 });
+      }
       return jsonResponse({ error: "Method Not Allowed; use POST for MCP requests" }, 405);
     }
     return jsonResponse({ status: "ok", service: "sentrace" }, 200);
@@ -180,12 +261,19 @@ export const handlers = {
       return handleEnvelopePost(request, Number(envelopeMatch[1]));
     }
     if (/\/mcp\/?$/.test(url.pathname)) {
-      return handleMcpPost(request);
+      return handleMcpPost(request, url);
     }
     return jsonResponse({ error: "Not Found" }, 404);
   },
 
   async OPTIONS(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (/\/mcp\/?$/.test(url.pathname)) {
+      const state = getConfiguredServerState();
+      if (!isMcpRequestAllowed(request, url, state.mcp)) {
+        return new Response(null, { status: 404 });
+      }
+    }
     return new Response(null, { status: 204, headers: corsHeaders(request) });
   }
 };
