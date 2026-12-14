@@ -17,6 +17,7 @@ export interface SentraceConfigureOptions extends SentraceOptions {
   pool?: PgPoolLike;
   autoMigrate?: boolean;
   publicBaseUrl?: string;
+  strict?: boolean;
   remoteEnvironments?: RemoteEnvironmentConfig[];
 }
 
@@ -68,6 +69,26 @@ export function detectServerEnvironment(explicitEnv?: string | null): string {
     }
   }
   return "production";
+}
+
+export function detectPublicBaseUrl(explicitBaseUrl?: string | null): string | null {
+  if (typeof explicitBaseUrl === "string" && explicitBaseUrl.trim()) {
+    return explicitBaseUrl.trim().replace(/\/+$/, "");
+  }
+  if (typeof process !== "undefined" && process.env) {
+    const candidates = [
+      process.env.SENTRACE_PUBLIC_BASE_URL,
+      process.env.AUTH_URL,
+      process.env.NEXTAUTH_URL,
+      process.env.APP_URL
+    ];
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim()) {
+        return c.trim().replace(/\/+$/, "");
+      }
+    }
+  }
+  return null;
 }
 
 export function detectServerRelease(explicitRelease?: string | null): string | null {
@@ -154,24 +175,12 @@ export async function initializeSelfHostedRuntime(
 }> {
   const environment = detectServerEnvironment(options.environment);
   const release = detectServerRelease(options.release);
-  const publicBaseUrl =
-    typeof options.publicBaseUrl === "string" && options.publicBaseUrl.trim()
-      ? options.publicBaseUrl.trim().replace(/\/+$/, "")
-      : null;
+  const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
   const remoteEnvironments = options.remoteEnvironments ? [...options.remoteEnvironments] : [];
 
-  const envDbUrl =
-    typeof process !== "undefined" && process.env && process.env.DATABASE_URL
-      ? process.env.DATABASE_URL.trim()
-      : "";
-  const databaseUrl =
-    typeof options.databaseUrl === "string" && options.databaseUrl.trim()
-      ? options.databaseUrl.trim()
-      : envDbUrl;
-
-  const pool = options.pool ? options.pool : databaseUrl ? createPgPool(databaseUrl) : null;
-
-  if (!pool) {
+  const isEdgeRuntime =
+    typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
+  if (isEdgeRuntime && !options.dsn && !options.pool) {
     const state: ConfiguredServerState = {
       pool: null,
       project: null,
@@ -183,6 +192,30 @@ export async function initializeSelfHostedRuntime(
     setConfiguredServerState(state);
     return { state, syntheticDsn: null };
   }
+
+  const envDbUrl =
+    typeof process !== "undefined" && process.env && process.env.DATABASE_URL
+      ? process.env.DATABASE_URL.trim()
+      : "";
+  const databaseUrl =
+    typeof options.databaseUrl === "string" && options.databaseUrl.trim()
+      ? options.databaseUrl.trim()
+      : envDbUrl;
+
+  if (!options.pool && !databaseUrl) {
+    const state: ConfiguredServerState = {
+      pool: null,
+      project: null,
+      environment,
+      release,
+      publicBaseUrl,
+      remoteEnvironments
+    };
+    setConfiguredServerState(state);
+    return { state, syntheticDsn: null };
+  }
+
+  const pool = options.pool ? options.pool : createPgPool(databaseUrl);
 
   if (options.autoMigrate) {
     await ensureSchema(pool);

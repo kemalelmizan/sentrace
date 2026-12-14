@@ -1,6 +1,6 @@
 import type { ParsedDsn } from "./types.ts";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.2.1";
 export const SDK_NAME = "sentrace.javascript.browser";
 export const SDK_SERVER_NAME = "sentrace.javascript.nextjs";
 export const SDK_CLIENT = `sentrace-js/${VERSION}`;

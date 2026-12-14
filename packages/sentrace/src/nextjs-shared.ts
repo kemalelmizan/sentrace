@@ -64,6 +64,23 @@ export interface SentraceMetaOptions {
   requestId?: string | null;
 }
 
+export interface ReportErrorContext {
+  surface?: string;
+  action?: string;
+  route?: string;
+  handled?: boolean;
+  captureControlFlowErrors?: boolean;
+  requestHeaders?: HeaderInput;
+  session?: SessionLike | null;
+  userEmail?: string | null;
+  tags?: Record<string, string | number | boolean>;
+  extra?: Record<string, unknown>;
+}
+
+export type NextResponseNextLike =
+  | { next(init: { request: { headers: Headers } }): Response }
+  | ((init: { request: { headers: Headers } }) => Response);
+
 const SENSITIVE_HEADER_NAMES = new Set([
   "authorization",
   "proxy-authorization",
@@ -204,6 +221,34 @@ export function mapSessionUser(session: SessionLike | null | undefined): User | 
     user.username = username;
   }
   return Object.keys(user).length > 0 ? user : null;
+}
+
+export function propagateNextRequest<R extends Response = Response>(
+  request: { headers: HeaderInput | Headers },
+  nextOrResponseClass: NextResponseNextLike
+): R {
+  const requestId = resolveRequestId(request.headers as HeaderInput);
+  const requestHeaders = new Headers(request.headers as HeadersInit);
+  requestHeaders.set("x-request-id", requestId);
+
+  const response =
+    typeof nextOrResponseClass === "function"
+      ? nextOrResponseClass({ request: { headers: requestHeaders } })
+      : nextOrResponseClass.next({ request: { headers: requestHeaders } });
+
+  try {
+    response.headers.set("x-request-id", requestId);
+  } catch (_err) {
+    // Ignore immutable headers if any
+  }
+  return response as R;
+}
+
+export function withRequestId<R extends Response = Response>(
+  request: { headers: HeaderInput | Headers },
+  nextFn: (init: { request: { headers: Headers } }) => R
+): R {
+  return propagateNextRequest<R>(request, nextFn);
 }
 
 export function getSentraceMetaProps(options: SentraceMetaOptions = {}): SentraceMetaTag[] {

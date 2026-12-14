@@ -404,7 +404,7 @@ test("configure() auto-migrates, ensures project + key, persists in_process erro
   }
 });
 
-test("sentrace print-schema CLI outputs all 5 sentrace_* tables", () => {
+test("sentrace print-schema CLI works both directly and via symlink", () => {
   const out = execFileSync(process.execPath, [path.join(pkgRoot, "bin/sentrace.mjs"), "print-schema"], {
     encoding: "utf8"
   });
@@ -417,4 +417,132 @@ test("sentrace print-schema CLI outputs all 5 sentrace_* tables", () => {
   ]) {
     assert.ok(out.includes(table), `Missing table ${table} in print-schema output`);
   }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sentrace-cli-symlink-"));
+  try {
+    const symlinkPath = path.join(tmpDir, "sentrace");
+    fs.symlinkSync(path.join(pkgRoot, "bin/sentrace.mjs"), symlinkPath);
+    const symOut = execFileSync(process.execPath, [symlinkPath, "print-schema"], {
+      encoding: "utf8"
+    });
+    assert.ok(symOut.includes("sentrace_projects"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("nextjs.server imports without react installed, configure() fails open + guards Edge, reportError & propagateNextRequest work, and nextjs.session has 'use client'", async () => {
+  const SentraceNoReact = await import(
+    pathToFileURL(path.join(pkgRoot, "dist/nextjs.server.mjs")).href
+  );
+  SentraceNoReact.resetServerClient();
+  SentraceNoReact.resetConfiguredServerState();
+
+  // 1. Edge runtime guard
+  const prevRuntime = process.env.NEXT_RUNTIME;
+  process.env.NEXT_RUNTIME = "edge";
+  try {
+    const edgeCfg = await SentraceNoReact.configure({ projectSlug: "idcard" });
+    assert.equal(edgeCfg.enabled, false);
+  } finally {
+    if (prevRuntime === undefined) {
+      delete process.env.NEXT_RUNTIME;
+    } else {
+      process.env.NEXT_RUNTIME = prevRuntime;
+    }
+  }
+
+  // 2. Fail-open on DB error (strict: false) vs rethrow (strict: true)
+  const failingPool = {
+    async query() {
+      throw new Error("ECONNREFUSED");
+    }
+  };
+  const warnCalls = [];
+  const origWarn = console.warn;
+  console.warn = (...args) => warnCalls.push(args.join(" "));
+  try {
+    const cfg = await SentraceNoReact.configure({ projectSlug: "idcard", pool: failingPool });
+    assert.equal(cfg.enabled, false);
+    assert.equal(warnCalls.length, 1);
+    assert.ok(warnCalls[0].includes("[sentrace]"));
+  } finally {
+    console.warn = origWarn;
+  }
+
+  await assert.rejects(
+    () => SentraceNoReact.configure({ projectSlug: "idcard", pool: failingPool, strict: true }),
+    /ECONNREFUSED/
+  );
+
+  // 3. reportError isomorphic behavior
+  const envelopes = [];
+  SentraceNoReact.init({
+    dsn: "https://pub123@errors.example.com/sentrace/7",
+    transport: () => ({
+      send: async (env) => {
+        envelopes.push(JSON.parse(env.trim().split("\n")[2]));
+        return { statusCode: 200 };
+      },
+      flush: async () => true
+    })
+  });
+
+  // Ignores NEXT_REDIRECT
+  assert.equal(
+    SentraceNoReact.reportError(Object.assign(new Error("NEXT_REDIRECT"), { digest: "NEXT_REDIRECT;replace;/login;307;" })),
+    ""
+  );
+
+  const eventId = SentraceNoReact.reportError(
+    Object.assign(new Error("Invite failed"), { digest: "445566" }),
+    {
+      surface: "admin_action",
+      action: "createInvite",
+      route: "/admin/invites",
+      handled: false,
+      requestHeaders: { "x-request-id": "req-rep-1" },
+      userEmail: "admin@example.com",
+      tags: { org: "acme" },
+      extra: { inviteCount: 2 }
+    }
+  );
+  assert.ok(eventId);
+  assert.equal(envelopes.length, 1);
+  assert.equal(envelopes[0].tags.surface, "admin_action");
+  assert.equal(envelopes[0].tags.action, "createInvite");
+  assert.equal(envelopes[0].tags.route, "/admin/invites");
+  assert.equal(envelopes[0].tags["nextjs.route"], "/admin/invites");
+  assert.equal(envelopes[0].tags.request_id, "req-rep-1");
+  assert.equal(envelopes[0].tags.nextjs_digest, "445566");
+  assert.equal(envelopes[0].tags.org, "acme");
+  assert.equal(envelopes[0].extra.inviteCount, 2);
+  assert.equal(envelopes[0].user.email, "admin@example.com");
+  assert.equal(envelopes[0].exception.values[0].mechanism.type, "nextjs.error_boundary");
+  assert.equal(envelopes[0].exception.values[0].mechanism.handled, false);
+
+  // 4. propagateNextRequest one-liner
+  let capturedReqHeaders = null;
+  const fakeNextResponse = {
+    next(init) {
+      capturedReqHeaders = init.request.headers;
+      return new Response(null, { status: 200 });
+    }
+  };
+  const res = SentraceNoReact.propagateNextRequest(
+    new Request("https://idcard.example.com/admin"),
+    fakeNextResponse
+  );
+  const propagatedId = res.headers.get("x-request-id");
+  assert.ok(propagatedId);
+  assert.equal(capturedReqHeaders.get("x-request-id"), propagatedId);
+
+  // 5. "use client"; at byte 0 of sentrace/nextjs/client
+  const sessionEsm = fs.readFileSync(path.join(pkgRoot, "dist/nextjs.session.mjs"), "utf8");
+  const sessionCjs = fs.readFileSync(path.join(pkgRoot, "dist/nextjs.session.cjs"), "utf8");
+  assert.ok(sessionEsm.startsWith('"use client";'));
+  assert.ok(sessionCjs.startsWith('"use client";'));
+
+  SentraceNoReact.resetServerClient();
+  SentraceNoReact.resetConfiguredServerState();
 });

@@ -186,6 +186,34 @@ function mapSessionUser(session                                )              {
   return Object.keys(user).length > 0 ? user : null;
 }
 
+function propagateNextRequest                               (
+  request                                    ,
+  nextOrResponseClass
+)    {
+  const requestId = resolveRequestId(request.headers               );
+  const requestHeaders = new Headers(request.headers               );
+  requestHeaders.set("x-request-id", requestId);
+
+  const response =
+    typeof nextOrResponseClass === "function"
+      ? nextOrResponseClass({ request: { headers: requestHeaders } })
+      : nextOrResponseClass.next({ request: { headers: requestHeaders } });
+
+  try {
+    response.headers.set("x-request-id", requestId);
+  } catch (_err) {
+    // Ignore immutable headers if any
+  }
+  return response     ;
+}
+
+function withRequestId                               (
+  request                                    ,
+  nextFn
+)    {
+  return propagateNextRequest   (request, nextFn);
+}
+
 function getSentraceMetaProps(options                      = {})                    {
   const tags                    = [];
   if (options.dsn) {
@@ -269,6 +297,61 @@ function captureNextError(error         , captureContext                 )      
   });
 }
 
+function reportError(error         , context                     = {})         {
+  try {
+    const client = getClient();
+    if (!client || !client.isEnabled()) {
+      return "";
+    }
+    if (!context.captureControlFlowErrors && isNextControlFlowError(error)) {
+      return "";
+    }
+    const digest = extractErrorDigest(error);
+
+    return withScope((scope) => {
+      if (context.surface) {
+        scope.setTag("surface", context.surface);
+      }
+      if (context.action) {
+        scope.setTag("action", context.action);
+      }
+      if (context.route) {
+        scope.setTag("route", context.route);
+        scope.setTag("nextjs.route", context.route);
+      }
+      if (context.requestHeaders) {
+        const reqId = resolveRequestId(context.requestHeaders);
+        if (reqId) {
+          scope.setTag("request_id", reqId);
+        }
+      }
+      if (digest) {
+        scope.setTag("nextjs_digest", digest);
+        scope.setExtra("digest", digest);
+      }
+      if (context.session !== undefined) {
+        scope.setUser(mapSessionUser(context.session));
+      } else if (context.userEmail) {
+        scope.setUser({ email: context.userEmail });
+      }
+      if (context.tags) {
+        scope.setTags(context.tags);
+      }
+      if (context.extra) {
+        scope.setExtras(context.extra);
+      }
+
+      const handled = context.handled !== false;
+      return client.captureExceptionWithMeta(error, scope, undefined, {
+        handled,
+        mechanismType: handled ? "generic" : "nextjs.error_boundary"
+      });
+    });
+  } catch (_err) {
+    return "";
+  }
+}
+
 function captureRequestError(
   _error         ,
   _request                 ,
@@ -320,9 +403,12 @@ const SentraceNextjsClient = {
   captureRequestError,
   captureRouterTransitionStart,
   captureNextError,
+  reportError,
   setUserFromSession,
   resolveRequestId,
   propagateRequestId,
+  propagateNextRequest,
+  withRequestId,
   getSentraceMetaProps,
   extractErrorDigest,
   isNextControlFlowError,
@@ -380,9 +466,12 @@ export {
   captureRequestError,
   captureRouterTransitionStart,
   captureNextError,
+  reportError,
   setUserFromSession,
   resolveRequestId,
   propagateRequestId,
+  propagateNextRequest,
+  withRequestId,
   getSentraceMetaProps,
   extractErrorDigest,
   isNextControlFlowError,

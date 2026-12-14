@@ -42,14 +42,17 @@ import {
   getSentraceMetaProps,
   isNextControlFlowError,
   mapSessionUser,
+  propagateNextRequest,
   propagateRequestId,
   resolveRequestId,
-  scrubRequestHeaders
+  scrubRequestHeaders,
+  withRequestId
 } from "./nextjs-shared.ts";
 import type {
   CaptureRequestErrorOptions,
   NextRequestErrorContext,
   NextRequestInfo,
+  ReportErrorContext,
   RouterTransitionEvent,
   SessionLike
 } from "./nextjs-shared.ts";
@@ -130,6 +133,61 @@ export function captureNextError(error: unknown, captureContext?: CaptureContext
   });
 }
 
+export function reportError(error: unknown, context: ReportErrorContext = {}): string {
+  try {
+    const client = getClient();
+    if (!client || !client.isEnabled()) {
+      return "";
+    }
+    if (!context.captureControlFlowErrors && isNextControlFlowError(error)) {
+      return "";
+    }
+    const digest = extractErrorDigest(error);
+
+    return withScope((scope) => {
+      if (context.surface) {
+        scope.setTag("surface", context.surface);
+      }
+      if (context.action) {
+        scope.setTag("action", context.action);
+      }
+      if (context.route) {
+        scope.setTag("route", context.route);
+        scope.setTag("nextjs.route", context.route);
+      }
+      if (context.requestHeaders) {
+        const reqId = resolveRequestId(context.requestHeaders);
+        if (reqId) {
+          scope.setTag("request_id", reqId);
+        }
+      }
+      if (digest) {
+        scope.setTag("nextjs_digest", digest);
+        scope.setExtra("digest", digest);
+      }
+      if (context.session !== undefined) {
+        scope.setUser(mapSessionUser(context.session));
+      } else if (context.userEmail) {
+        scope.setUser({ email: context.userEmail });
+      }
+      if (context.tags) {
+        scope.setTags(context.tags);
+      }
+      if (context.extra) {
+        scope.setExtras(context.extra);
+      }
+
+      const handled = context.handled !== false;
+      return client.captureExceptionWithMeta(error, scope, undefined, {
+        handled,
+        mechanismType: handled ? "generic" : "nextjs.error_boundary"
+      });
+    });
+  } catch (_err) {
+    return "";
+  }
+}
+
 export function captureRequestError(
   _error: unknown,
   _request: NextRequestInfo,
@@ -180,6 +238,8 @@ export {
   handlers,
   resolveRequestId,
   propagateRequestId,
+  propagateNextRequest,
+  withRequestId,
   getSentraceMetaProps,
   extractErrorDigest,
   isNextControlFlowError,

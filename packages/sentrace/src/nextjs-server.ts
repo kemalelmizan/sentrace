@@ -1,4 +1,4 @@
-import * as ReactNamespace from "react";
+import type * as ReactNamespace from "react";
 import {
   SDK_CLIENT,
   SDK_NAME,
@@ -14,18 +14,21 @@ import {
   getSentraceMetaProps,
   isNextControlFlowError,
   mapSessionUser,
+  propagateNextRequest,
   propagateRequestId,
   resolveRequestId,
-  scrubRequestHeaders
+  scrubRequestHeaders,
+  withRequestId
 } from "./nextjs-shared.ts";
 import type {
   CaptureRequestErrorOptions,
+  HeaderInput,
   NextRequestErrorContext,
   NextRequestInfo,
+  ReportErrorContext,
   RouterTransitionEvent,
   SessionLike
 } from "./nextjs-shared.ts";
-import { ErrorBoundary, withErrorBoundary } from "./react.ts";
 import { Scope } from "./scope.ts";
 import {
   ServerClient,
@@ -52,8 +55,6 @@ import {
   serverWithScope
 } from "./server-client.ts";
 import { createServerTransport } from "./server-transport.ts";
-import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
-import type { CaptureContext } from "./types.ts";
 import { handlers } from "./server/handlers.ts";
 import {
   MCP_TOOL_DEFINITIONS,
@@ -63,12 +64,15 @@ import {
   issueMcpToken
 } from "./server/mcp.ts";
 import {
+  detectPublicBaseUrl,
   getConfiguredServerState,
   initializeSelfHostedRuntime,
   resetConfiguredServerState
 } from "./server/runtime.ts";
 import type { SentraceConfigureOptions } from "./server/runtime.ts";
 import { SENTRACE_SCHEMA_SQL, ensureSchema } from "./server/schema.ts";
+import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
+import type { CaptureContext } from "./types.ts";
 
 export interface SentraceMetaTagsProps {
   projectSlug?: string;
@@ -78,24 +82,119 @@ export interface SentraceMetaTagsProps {
   headers?: HeaderInput;
 }
 
+let pendingConfigureOptions: SentraceConfigureOptions | null = null;
+let lastConfigureRetryAt = 0;
+
+function loadReactSync(): typeof ReactNamespace | null {
+  try {
+    if (typeof module !== "undefined" && typeof module.require === "function") {
+      const mod = module.require("react") as typeof ReactNamespace & { default?: typeof ReactNamespace };
+      return mod && (mod as { default?: typeof ReactNamespace }).default &&
+        typeof (mod as { default?: typeof ReactNamespace }).default!.createElement === "function"
+        ? (mod as { default: typeof ReactNamespace }).default
+        : mod;
+    }
+  } catch (_err) {
+    // React not available synchronously
+  }
+  return null;
+}
+
+async function loadReactAsync(): Promise<typeof ReactNamespace | null> {
+  const syncReact = loadReactSync();
+  if (syncReact) {
+    return syncReact;
+  }
+  try {
+    const mod = (await import("react")) as typeof ReactNamespace & { default?: typeof ReactNamespace };
+    return mod && mod.default && typeof mod.default.createElement === "function" ? mod.default : mod;
+  } catch (_err) {
+    return null;
+  }
+}
+
+export class ErrorBoundary {
+  constructor(props: Record<string, unknown>) {
+    const R = loadReactSync();
+    if (!R || typeof R.Component !== "function") {
+      throw new Error("Sentrace ErrorBoundary requires 'react' to be installed.");
+    }
+    const inst = new (R.Component as unknown as new (p: Record<string, unknown>) => Record<string, unknown>)(props);
+    inst.state = { hasError: false, error: null, componentStack: null, eventId: null };
+    return inst as unknown as ErrorBoundary;
+  }
+}
+
+export function withErrorBoundary<P extends Record<string, unknown>>(
+  WrappedComponent: ReactNamespace.ComponentType<P>,
+  _errorBoundaryOptions?: Record<string, unknown>
+): ReactNamespace.ComponentType<P> {
+  return WrappedComponent;
+}
+
 export async function configure(
   options: SentraceConfigureOptions = {}
 ): Promise<ReturnType<typeof serverInit>> {
-  const { state, syntheticDsn, transportFactory } = await initializeSelfHostedRuntime(options);
-  if (syntheticDsn && transportFactory) {
+  const isEdgeRuntime =
+    typeof process !== "undefined" && process.env && process.env.NEXT_RUNTIME === "edge";
+  if (isEdgeRuntime && !options.dsn && !options.pool) {
+    pendingConfigureOptions = null;
     return serverInit({
       ...options,
-      dsn: syntheticDsn,
-      environment: state.environment,
-      release: state.release !== null ? state.release : undefined,
-      transport: transportFactory
+      dsn: null,
+      enabled: false
     });
   }
-  return serverInit({
-    ...options,
-    environment: state.environment,
-    release: state.release !== null ? state.release : undefined
-  });
+
+  try {
+    const { state, syntheticDsn, transportFactory } = await initializeSelfHostedRuntime(options);
+    pendingConfigureOptions = null;
+    if (syntheticDsn && transportFactory) {
+      return serverInit({
+        ...options,
+        dsn: syntheticDsn,
+        environment: state.environment,
+        release: state.release !== null ? state.release : undefined,
+        transport: transportFactory
+      });
+    }
+    return serverInit({
+      ...options,
+      environment: state.environment,
+      release: state.release !== null ? options.release : undefined
+    });
+  } catch (err) {
+    if (options.strict === true) {
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[sentrace] Failed to initialize self-hosted PostgreSQL runtime (fail-open): ${msg}`);
+    pendingConfigureOptions = options;
+    lastConfigureRetryAt = Date.now();
+    return serverInit({
+      ...options,
+      dsn: null,
+      enabled: false
+    });
+  }
+}
+
+async function ensureConfiguredRetry(): Promise<void> {
+  if (!pendingConfigureOptions) {
+    return;
+  }
+  const client = getServerClient();
+  if (client && client.isEnabled()) {
+    pendingConfigureOptions = null;
+    return;
+  }
+  const now = Date.now();
+  if (now - lastConfigureRetryAt < 5000) {
+    return;
+  }
+  lastConfigureRetryAt = now;
+  const opts = pendingConfigureOptions;
+  await configure(opts);
 }
 
 export async function SentraceMetaTags(
@@ -134,7 +233,7 @@ export async function SentraceMetaTags(
     return raw ? String(raw).trim() || undefined : undefined;
   };
 
-  let baseUrl = props.publicBaseUrl || state.publicBaseUrl || "";
+  let baseUrl = detectPublicBaseUrl(props.publicBaseUrl) || state.publicBaseUrl || "";
   if (!baseUrl) {
     const host = readHdr("x-forwarded-host") || readHdr("host");
     if (host) {
@@ -160,12 +259,10 @@ export async function SentraceMetaTags(
     requestId: reqId
   });
 
-  const R = (
-    (ReactNamespace as unknown as { default?: typeof ReactNamespace }).default &&
-    typeof (ReactNamespace as unknown as { default?: typeof ReactNamespace }).default!.createElement === "function"
-      ? (ReactNamespace as unknown as { default: typeof ReactNamespace }).default
-      : ReactNamespace
-  );
+  const R = await loadReactAsync();
+  if (!R || typeof R.createElement !== "function") {
+    return null;
+  }
 
   return R.createElement(
     R.Fragment,
@@ -229,14 +326,70 @@ export function captureNextError(error: unknown, captureContext?: CaptureContext
   });
 }
 
+export function reportError(error: unknown, context: ReportErrorContext = {}): string {
+  try {
+    const client = getServerClient();
+    if (!client || !client.isEnabled()) {
+      return "";
+    }
+    if (!context.captureControlFlowErrors && isNextControlFlowError(error)) {
+      return "";
+    }
+    const digest = extractErrorDigest(error);
+
+    return serverWithScope((scope) => {
+      if (context.surface) {
+        scope.setTag("surface", context.surface);
+      }
+      if (context.action) {
+        scope.setTag("action", context.action);
+      }
+      if (context.route) {
+        scope.setTag("route", context.route);
+        scope.setTag("nextjs.route", context.route);
+      }
+      if (context.requestHeaders) {
+        const reqId = resolveRequestId(context.requestHeaders);
+        if (reqId) {
+          scope.setTag("request_id", reqId);
+        }
+      }
+      if (digest) {
+        scope.setTag("nextjs_digest", digest);
+        scope.setExtra("digest", digest);
+      }
+      if (context.session !== undefined) {
+        scope.setUser(mapSessionUser(context.session));
+      } else if (context.userEmail) {
+        scope.setUser({ email: context.userEmail });
+      }
+      if (context.tags) {
+        scope.setTags(context.tags);
+      }
+      if (context.extra) {
+        scope.setExtras(context.extra);
+      }
+
+      const handled = context.handled !== false;
+      return client.captureExceptionWithMeta(error, scope, undefined, {
+        handled,
+        mechanismType: handled ? "generic" : "nextjs.error_boundary"
+      });
+    });
+  } catch (_err) {
+    return "";
+  }
+}
+
 export async function captureRequestError(
   error: unknown,
   request: NextRequestInfo,
   context: NextRequestErrorContext,
   options?: CaptureRequestErrorOptions
 ): Promise<void> {
+  await ensureConfiguredRetry();
   const client = getServerClient();
-  if (!client) {
+  if (!client || !client.isEnabled()) {
     return;
   }
   if ((!options || !options.captureControlFlowErrors) && isNextControlFlowError(error)) {
@@ -302,8 +455,6 @@ export {
   SDK_CLIENT,
   ServerClient,
   Scope,
-  ErrorBoundary,
-  withErrorBoundary,
   serverInit as init,
   getServerClient as getClient,
   serverIsInitialized as isInitialized,
@@ -338,6 +489,8 @@ export {
   resetConfiguredServerState,
   resolveRequestId,
   propagateRequestId,
+  propagateNextRequest,
+  withRequestId,
   getSentraceMetaProps,
   extractErrorDigest,
   isNextControlFlowError,

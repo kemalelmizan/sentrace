@@ -127,8 +127,26 @@ export interface SentraceConfigureOptions extends SentraceOptions {
   pool?: unknown;
   autoMigrate?: boolean;
   publicBaseUrl?: string;
+  strict?: boolean;
   remoteEnvironments?: Array<{ name: string; url: string; token?: string }>;
 }
+
+export interface ReportErrorContext {
+  surface?: string;
+  action?: string;
+  route?: string;
+  handled?: boolean;
+  captureControlFlowErrors?: boolean;
+  requestHeaders?: HeaderInput;
+  session?: SessionLike | null;
+  userEmail?: string | null;
+  tags?: Record<string, string | number | boolean>;
+  extra?: Record<string, unknown>;
+}
+
+export type NextResponseNextLike =
+  | { next(init: { request: { headers: Headers } }): Response }
+  | ((init: { request: { headers: Headers } }) => Response);
 
 export declare const handlers: {
   GET(request: Request): Promise<Response>;
@@ -152,6 +170,15 @@ export declare function propagateRequestId(
   headers: { set(name: string, value: string): void } | Record<string, string>,
   requestId?: string
 ): string;
+export declare function propagateNextRequest<R extends Response = Response>(
+  request: { headers: HeaderInput | Headers },
+  nextOrResponseClass: NextResponseNextLike
+): R;
+export declare function withRequestId<R extends Response = Response>(
+  request: { headers: HeaderInput | Headers },
+  nextFn: (init: { request: { headers: Headers } }) => R
+): R;
+export declare function reportError(error: unknown, context?: ReportErrorContext): string;
 export declare function extractErrorDigest(error: unknown): string | undefined;
 export declare function isNextControlFlowError(error: unknown): boolean;
 export declare function scrubRequestHeaders(

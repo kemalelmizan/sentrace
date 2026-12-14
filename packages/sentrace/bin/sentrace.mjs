@@ -200,7 +200,18 @@ Commands:
   }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
+let isDirectCliExecution = false;
+if (process.argv[1]) {
+  try {
+    isDirectCliExecution =
+      fs.realpathSync(fileURLToPath(import.meta.url)) ===
+      fs.realpathSync(path.resolve(process.argv[1]));
+  } catch (_err) {
+    isDirectCliExecution = false;
+  }
+}
+
+if (isDirectCliExecution) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

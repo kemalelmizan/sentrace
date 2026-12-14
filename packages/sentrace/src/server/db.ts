@@ -115,7 +115,11 @@ export function createPgPool(databaseUrl: string): PgPoolLike {
     );
   }
 
-  return new pgMod.Pool({ connectionString: databaseUrl });
+  return new pgMod.Pool({
+    connectionString: databaseUrl,
+    max: 4,
+    connectionTimeoutMillis: 5000
+  });
 }
 
 export async function withPgTransaction<T>(
