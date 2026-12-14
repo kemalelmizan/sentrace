@@ -89,14 +89,14 @@ test("sentrace/nextjs server initializes without browser globals and delivers Se
     assert.equal(captured.length, 1);
     assert.equal(
       captured[0].url,
-      "https://errors.example.com/sentrace/api/7/envelope?sentry_key=pub123&sentry_version=7&sentry_client=sentrace-js%2F0.1.8"
+      "https://errors.example.com/sentrace/api/7/envelope?sentry_key=pub123&sentry_version=7&sentry_client=sentrace-js%2F0.2.0"
     );
     const { event } = parseEnvelope(captured[0].init.body);
     assert.equal(event.message, "Server boot warning");
     assert.equal(event.level, "warning");
     assert.equal(event.release, "2026.12.14");
     assert.equal(event.sdk.name, "sentrace.javascript.nextjs");
-    assert.equal(event.sdk.version, "0.1.8");
+    assert.equal(event.sdk.version, "0.2.0");
 
     await SentraceNextServer.close();
     assert.equal(SentraceNextServer.isEnabled(), false);

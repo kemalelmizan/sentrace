@@ -1,6 +1,6 @@
 {
   "name": "sentrace",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "description": "Zero-dependency @sentry/browser-compatible frontend error capturing SDK for Sentrace — cohesively integrated with Ruby on Rails, Hotwire, React, and federated MCP.",
   "license": "MIT",
   "author": "Kemal Elmizan <kemalelmizan@gmail.com>",
@@ -75,22 +75,31 @@
     },
     "./package.json": "./package.json"
   },
+  "bin": {
+    "sentrace": "./bin/sentrace.mjs",
+    "sentrace-mcp": "./bin/sentrace-mcp.mjs"
+  },
   "files": [
     "dist",
     "react",
     "nextjs",
+    "bin",
     "LICENSE.txt",
     "README.md"
   ],
   "peerDependencies": {
     "react": ">=16.8.0",
-    "next": ">=15.0.0"
+    "next": ">=15.0.0",
+    "pg": ">=8.0.0"
   },
   "peerDependenciesMeta": {
     "react": {
       "optional": true
     },
     "next": {
+      "optional": true
+    },
+    "pg": {
       "optional": true
     }
   },

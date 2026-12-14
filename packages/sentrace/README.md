@@ -148,37 +148,72 @@ end
 
 ## Next.js Integration (`sentrace/nextjs`)
 
-`sentrace/nextjs` supports Next.js App Router (Next.js 15/16+, Node.js, Edge, and browser runtimes) via conditional `package.json` exports with zero runtime dependencies.
+`sentrace/nextjs` supports **self-hosted Next.js App Router** (Next.js 15/16+, Node.js, Edge, and browser runtimes) using your app's own PostgreSQL `DATABASE_URL` — requiring **zero** `SENTRACE_DSN`, `NEXT_PUBLIC_SENTRACE_DSN`, `SENTRACE_ENVIRONMENT`, or `SENTRACE_RELEASE` environment variables.
 
-1. **Server instrumentation (`src/instrumentation.ts`)**:
+1. **Create the 5 `sentrace_*` tables** (or pass `autoMigrate: true` to `configure()`):
+
+```bash
+npx sentrace migrate
+# Or drop a migration into Prisma:
+npx sentrace print-schema --out prisma/migrations/20261214000000_sentrace/migration.sql
+```
+
+2. **Server instrumentation (`src/instrumentation.ts`)**:
 
 ```ts
 import * as Sentrace from "sentrace/nextjs";
 
-export function register() {
-  Sentrace.init({
-    dsn: process.env.SENTRACE_DSN,
-    environment: process.env.NODE_ENV,
-    release: process.env.NEXT_PUBLIC_APP_RELEASE
+export async function register() {
+  await Sentrace.configure({
+    projectSlug: "my-app" // uses process.env.DATABASE_URL & process.env.NODE_ENV automatically
   });
 }
 
 export const onRequestError = Sentrace.captureRequestError;
 ```
 
-2. **Client instrumentation (`src/instrumentation-client.ts`)**:
+3. **Mount the App Router Route Handler (`src/app/sentrace/[[...sentrace]]/route.ts`)**:
 
 ```ts
+import { handlers } from "sentrace/nextjs";
+
+export const { GET, POST, OPTIONS } = handlers;
+```
+
+4. **Render `<SentraceMetaTags />` in `src/app/layout.tsx` & initialize client (`src/instrumentation-client.ts`)**:
+
+```tsx
+// src/app/layout.tsx
+import { SentraceMetaTags } from "sentrace/nextjs";
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>
+        <SentraceMetaTags />
+        {children}
+      </body>
+    </html>
+  );
+}
+```
+
+```ts
+// src/instrumentation-client.ts
 import * as Sentrace from "sentrace/nextjs";
 
-Sentrace.init({
-  dsn: process.env.NEXT_PUBLIC_SENTRACE_DSN,
-  environment: process.env.NODE_ENV,
-  release: process.env.NEXT_PUBLIC_APP_RELEASE
-});
-
+Sentrace.init(); // auto-discovers <meta name="sentrace-*">
 export const onRouterTransitionStart = Sentrace.captureRouterTransitionStart;
 ```
+
+5. **CLI & Local stdio MCP server**:
+
+```bash
+npx sentrace bootstrap --slug my-app
+npx sentrace-mcp
+```
+
+> **Note:** For Edge-only or external-DSN deployments without `DATABASE_URL`, `Sentrace.init({ dsn })` remains supported as an optional fallback.
 
 3. **Global error boundary (`src/app/global-error.tsx`)**:
 

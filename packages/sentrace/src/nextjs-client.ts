@@ -1,3 +1,4 @@
+import * as ReactNamespace from "react";
 import {
   BrowserClient,
   addBreadcrumb,
@@ -56,7 +57,37 @@ import { ErrorBoundary, withErrorBoundary } from "./react.ts";
 import { Scope } from "./scope.ts";
 import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
 import { createBrowserTransport } from "./transport.ts";
-import type { CaptureContext } from "./types.ts";
+import type { CaptureContext, SentraceOptions } from "./types.ts";
+
+export interface SentraceMetaTagsProps {
+  projectSlug?: string;
+  publicBaseUrl?: string;
+  mountPath?: string;
+  requestId?: string;
+  headers?: Record<string, string | string[] | undefined>;
+}
+
+export function configure(options: SentraceOptions = {}): Promise<ReturnType<typeof init>> {
+  return Promise.resolve(init(options));
+}
+
+export function SentraceMetaTags(
+  _props: SentraceMetaTagsProps = {}
+): Promise<ReactNamespace.ReactNode> {
+  return Promise.resolve(null);
+}
+
+export const handlers = {
+  async GET(_request: Request): Promise<Response> {
+    return new Response(JSON.stringify({ error: "Not available in browser runtime" }), { status: 501 });
+  },
+  async POST(_request: Request): Promise<Response> {
+    return new Response(JSON.stringify({ error: "Not available in browser runtime" }), { status: 501 });
+  },
+  async OPTIONS(_request: Request): Promise<Response> {
+    return new Response(null, { status: 204 });
+  }
+};
 
 export function captureRouterTransitionStart(
   url: string,
@@ -144,6 +175,9 @@ export {
   flush,
   close,
   resetClient,
+  configure,
+  SentraceMetaTags,
+  handlers,
   resolveRequestId,
   propagateRequestId,
   getSentraceMetaProps,

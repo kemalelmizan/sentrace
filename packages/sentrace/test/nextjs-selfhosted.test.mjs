@@ -1,0 +1,420 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pkgRoot = path.resolve(__dirname, "..");
+
+function createMockPgPool() {
+  const projects = [];
+  const projectKeys = [];
+  const issues = [];
+  const events = [];
+  const mcpTokens = [];
+  let schemaApplied = false;
+
+  const pool = {
+    schemaApplied: () => schemaApplied,
+    projects,
+    projectKeys,
+    issues,
+    events,
+    mcpTokens,
+    async connect() {
+      return {
+        async query(sql, params = []) {
+          return pool.query(sql, params);
+        },
+        release() {}
+      };
+    },
+    async query(sql, params = []) {
+      const normalized = sql.replace(/\s+/g, " ").trim();
+      if (normalized === "BEGIN" || normalized === "COMMIT" || normalized === "ROLLBACK") {
+        return { rows: [] };
+      }
+      if (normalized.includes("CREATE TABLE IF NOT EXISTS sentrace_projects")) {
+        schemaApplied = true;
+        return { rows: [] };
+      }
+      if (normalized.startsWith("INSERT INTO sentrace_projects")) {
+        const [name, slug] = params;
+        let existing = projects.find((p) => p.slug === slug);
+        if (!existing) {
+          existing = {
+            id: projects.length + 1,
+            name,
+            slug,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          };
+          projects.push(existing);
+        }
+        return { rows: [existing] };
+      }
+      if (normalized.startsWith("SELECT id FROM sentrace_projects WHERE slug = $1")) {
+        const found = projects.find((p) => p.slug === params[0]);
+        return { rows: found ? [{ id: found.id }] : [] };
+      }
+      if (normalized.startsWith("SELECT id, name, slug, created_at FROM sentrace_projects")) {
+        return { rows: projects };
+      }
+      if (normalized.startsWith("SELECT public_key FROM sentrace_project_keys WHERE project_id = $1")) {
+        const pid = Number(params[0]);
+        return {
+          rows: projectKeys.filter((k) => k.project_id === pid && k.active && !k.revoked_at)
+        };
+      }
+      if (normalized.startsWith("INSERT INTO sentrace_project_keys")) {
+        const [project_id, public_key] = params;
+        const row = {
+          id: projectKeys.length + 1,
+          project_id: Number(project_id),
+          public_key,
+          active: true,
+          revoked_at: null
+        };
+        projectKeys.push(row);
+        return { rows: [row] };
+      }
+      if (normalized.startsWith("INSERT INTO sentrace_issues")) {
+        const [project_id, fingerprint, status, level, exception_type, message, occurred_at] = params;
+        let issue = issues.find(
+          (i) => i.project_id === Number(project_id) && i.fingerprint === fingerprint
+        );
+        if (!issue) {
+          issue = {
+            id: issues.length + 1,
+            project_id: Number(project_id),
+            fingerprint,
+            status: Number(status),
+            level: Number(level),
+            exception_type,
+            message,
+            first_seen_at: occurred_at,
+            last_seen_at: occurred_at,
+            event_count: 0,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+          };
+          issues.push(issue);
+        }
+        return { rows: [{ id: issue.id }] };
+      }
+      if (normalized.startsWith("INSERT INTO sentrace_events")) {
+        const [
+          project_id,
+          issue_id,
+          event_id,
+          occurred_at,
+          received_at,
+          environment,
+          release,
+          platform,
+          level,
+          logger,
+          culprit,
+          event_data_json
+        ] = params;
+        const dup = events.find(
+          (e) => e.project_id === Number(project_id) && e.event_id === event_id
+        );
+        if (dup) {
+          return { rows: [] };
+        }
+        const row = {
+          id: events.length + 1,
+          project_id: Number(project_id),
+          issue_id: Number(issue_id),
+          event_id,
+          occurred_at,
+          received_at,
+          environment,
+          release,
+          platform,
+          level: Number(level),
+          logger,
+          culprit,
+          event_data: JSON.parse(event_data_json)
+        };
+        events.push(row);
+        return { rows: [{ id: row.id }] };
+      }
+      if (normalized.startsWith("UPDATE sentrace_issues SET event_count = event_count + 1")) {
+        const issueId = Number(params[7]);
+        const issue = issues.find((i) => i.id === issueId);
+        if (issue) {
+          issue.event_count += 1;
+          issue.last_seen_at = params[0];
+          issue.level = Number(params[1]);
+        }
+        return { rows: [] };
+      }
+      if (normalized.startsWith("INSERT INTO sentrace_mcp_tokens")) {
+        const [name, token_prefix, token_digest, scopes, project_id, expires_at] = params;
+        const row = {
+          id: mcpTokens.length + 1,
+          name,
+          token_prefix,
+          token_digest,
+          active: true,
+          scopes,
+          project_id,
+          expires_at,
+          revoked_at: null,
+          last_used_at: null
+        };
+        mcpTokens.push(row);
+        return { rows: [row] };
+      }
+      if (normalized.includes("FROM sentrace_mcp_tokens WHERE token_digest = $1")) {
+        const found = mcpTokens.find(
+          (t) => t.token_digest === params[0] && t.active && !t.revoked_at
+        );
+        return { rows: found ? [found] : [] };
+      }
+      if (normalized.startsWith("UPDATE sentrace_mcp_tokens SET last_used_at")) {
+        return { rows: [] };
+      }
+      if (normalized.includes("FROM sentrace_issues i")) {
+        return { rows: issues };
+      }
+      if (normalized.startsWith("SELECT * FROM sentrace_issues WHERE id = $1")) {
+        const found = issues.find((i) => i.id === Number(params[0]));
+        return { rows: found ? [found] : [] };
+      }
+      if (normalized.startsWith("SELECT event_id, occurred_at")) {
+        return { rows: events.filter((e) => e.issue_id === Number(params[0])) };
+      }
+      if (normalized.startsWith("UPDATE sentrace_issues SET status = $1")) {
+        const found = issues.find((i) => i.id === Number(params[1]));
+        if (!found) {
+          return { rows: [] };
+        }
+        found.status = Number(params[0]);
+        return { rows: [{ id: found.id, status: found.status }] };
+      }
+      if (normalized.includes("FROM sentrace_events") && normalized.includes("WHERE event_id = $1")) {
+        const found = events.find((e) => e.event_id === params[0]);
+        return { rows: found ? [found] : [] };
+      }
+      if (normalized.includes("FROM sentrace_events")) {
+        return { rows: events };
+      }
+      return { rows: [] };
+    }
+  };
+  return pool;
+}
+
+function createSelfHostedHarness() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sentrace-selfhosted-"));
+  const pkgDir = path.join(tmpDir, "node_modules/sentrace");
+  const reactMockDir = path.join(tmpDir, "node_modules/react");
+  fs.mkdirSync(pkgDir, { recursive: true });
+  fs.mkdirSync(reactMockDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(reactMockDir, "package.json"),
+    JSON.stringify({
+      name: "react",
+      version: "19.0.0",
+      main: "./index.js",
+      exports: { ".": "./index.js" }
+    })
+  );
+  fs.writeFileSync(
+    path.join(reactMockDir, "index.js"),
+    `"use strict";
+const ELEMENT_TYPE = Symbol.for("react.element");
+function Component(props) { this.props = props || {}; }
+Component.prototype.isReactComponent = {};
+module.exports = {
+  Component: Component,
+  Fragment: Symbol.for("react.fragment"),
+  createElement: function(type, props) {
+    var children = Array.prototype.slice.call(arguments, 2);
+    return { $$typeof: ELEMENT_TYPE, type: type, props: Object.assign({}, props || {}, { children: children.length === 1 ? children[0] : children }) };
+  }
+};
+`
+  );
+
+  fs.cpSync(path.join(pkgRoot, "package.json"), path.join(pkgDir, "package.json"));
+  fs.cpSync(path.join(pkgRoot, "dist"), path.join(pkgDir, "dist"), { recursive: true });
+  fs.cpSync(path.join(pkgRoot, "react"), path.join(pkgDir, "react"), { recursive: true });
+  fs.cpSync(path.join(pkgRoot, "nextjs"), path.join(pkgDir, "nextjs"), { recursive: true });
+
+  return {
+    tmpDir,
+    pkgDir,
+    cleanup() {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
+}
+
+test("configure() auto-migrates, ensures project + key, persists in_process errors, renders <SentraceMetaTags />, and serves HTTP envelope + MCP handlers", async () => {
+  const harness = createSelfHostedHarness();
+  try {
+    const Sentrace = await import(
+      pathToFileURL(path.join(harness.pkgDir, "dist/nextjs.server.mjs")).href
+    );
+    Sentrace.resetServerClient();
+    Sentrace.resetConfiguredServerState();
+
+    const pool = createMockPgPool();
+    await Sentrace.configure({
+      projectSlug: "idcard",
+      pool,
+      autoMigrate: true,
+      environment: "production",
+      release: "2026.12.14"
+    });
+
+    assert.equal(pool.schemaApplied(), true);
+    assert.equal(pool.projects.length, 1);
+    assert.equal(pool.projects[0].slug, "idcard");
+    assert.equal(pool.projectKeys.length, 1);
+
+    // 1. In-process server captureRequestError -> direct PG write (ingestion_source = "in_process")
+    await Sentrace.captureRequestError(
+      Object.assign(new Error("Prisma timeout"), { digest: "998877" }),
+      {
+        path: "/api/id-cards?token=secret",
+        method: "POST",
+        headers: { "x-request-id": "req-inproc-1" }
+      },
+      { routerKind: "App Router", routePath: "/api/id-cards", routeType: "route" }
+    );
+
+    assert.equal(pool.issues.length, 1);
+    assert.equal(pool.events.length, 1);
+    assert.equal(pool.events[0].event_data.ingestion_source, "in_process");
+    assert.equal(pool.events[0].event_data.tags.request_id, "req-inproc-1");
+    assert.equal(pool.events[0].event_data.tags.nextjs_digest, "998877");
+
+    // 2. <SentraceMetaTags /> derives same-origin DSN from request headers
+    const metaEl = await Sentrace.SentraceMetaTags({
+      headers: {
+        "x-forwarded-proto": "https",
+        "x-forwarded-host": "idcard.example.com",
+        "x-request-id": "req-render-1"
+      }
+    });
+    assert.ok(metaEl);
+    const metaProps = metaEl.props.children.map((c) => ({ name: c.props.name, content: c.props.content }));
+    assert.deepEqual(metaProps, [
+      {
+        name: "sentrace-dsn",
+        content: `https://${pool.projectKeys[0].public_key}@idcard.example.com/sentrace/1`
+      },
+      { name: "sentrace-environment", content: "production" },
+      { name: "sentrace-release", content: "2026.12.14" },
+      { name: "sentrace-request-id", content: "req-render-1" }
+    ]);
+
+    // 3. Mounted App Router Route Handler: OPTIONS + POST /sentrace/api/1/envelope
+    const optRes = await Sentrace.handlers.OPTIONS(
+      new Request("https://idcard.example.com/sentrace/api/1/envelope", { method: "OPTIONS" })
+    );
+    assert.equal(optRes.status, 204);
+
+    const envelopeBody = [
+      JSON.stringify({ sent_at: new Date().toISOString() }),
+      JSON.stringify({ type: "event" }),
+      JSON.stringify({
+        event_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        timestamp: new Date().toISOString(),
+        platform: "javascript",
+        level: "error",
+        message: "Client crash",
+        user: { id: "user-42", email: "user@example.com" }
+      })
+    ].join("\n");
+
+    const envRes = await Sentrace.handlers.POST(
+      new Request(
+        `https://idcard.example.com/sentrace/api/1/envelope?sentry_key=${pool.projectKeys[0].public_key}`,
+        {
+          method: "POST",
+          body: envelopeBody,
+          headers: { "Content-Type": "text/plain;charset=UTF-8" }
+        }
+      )
+    );
+    assert.equal(envRes.status, 200);
+    assert.equal(pool.events.length, 2);
+    assert.equal(pool.events[1].event_data.ingestion_source, "http_dsn");
+    assert.ok(pool.events[1].event_data.user.id_hash);
+    assert.equal(pool.events[1].event_data.user.email, undefined);
+
+    // 4. Mounted MCP Endpoint: POST /sentrace/mcp
+    const { rawToken } = await Sentrace.issueMcpToken(pool, { name: "test-agent" });
+    const unauthRes = await Sentrace.handlers.POST(
+      new Request("https://idcard.example.com/sentrace/mcp", {
+        method: "POST",
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })
+      })
+    );
+    assert.equal(unauthRes.status, 401);
+
+    const toolsRes = await Sentrace.handlers.POST(
+      new Request("https://idcard.example.com/sentrace/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${rawToken}`
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })
+      })
+    );
+    assert.equal(toolsRes.status, 200);
+    const toolsJson = await toolsRes.json();
+    assert.equal(toolsJson.result.tools.length, 8);
+
+    const listIssuesRes = await Sentrace.handlers.POST(
+      new Request("https://idcard.example.com/sentrace/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${rawToken}`
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "list_issues", arguments: {} }
+        })
+      })
+    );
+    assert.equal(listIssuesRes.status, 200);
+    const listIssuesJson = await listIssuesRes.json();
+    const parsedIssues = JSON.parse(listIssuesJson.result.content[0].text);
+    assert.equal(parsedIssues.issues.length, 2);
+
+    Sentrace.resetServerClient();
+    Sentrace.resetConfiguredServerState();
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("sentrace print-schema CLI outputs all 5 sentrace_* tables", () => {
+  const out = execFileSync(process.execPath, [path.join(pkgRoot, "bin/sentrace.mjs"), "print-schema"], {
+    encoding: "utf8"
+  });
+  for (const table of [
+    "sentrace_projects",
+    "sentrace_project_keys",
+    "sentrace_issues",
+    "sentrace_events",
+    "sentrace_mcp_tokens"
+  ]) {
+    assert.ok(out.includes(table), `Missing table ${table} in print-schema output`);
+  }
+});

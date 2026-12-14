@@ -1,0 +1,213 @@
+import type { SentraceOptions, Transport, TransportMakeRequestResponse } from "../types.ts";
+import { createPgPool, ensureProjectAndKey } from "./db.ts";
+import type { EnsuredProject } from "./db.ts";
+import {
+  normalizeAndSanitizeEvent,
+  parseSentryEnvelope,
+  persistNormalizedEvent
+} from "./ingestion.ts";
+import type { RemoteEnvironmentConfig } from "./mcp.ts";
+import { ensureSchema } from "./schema.ts";
+import type { PgPoolLike } from "./schema.ts";
+
+export interface SentraceConfigureOptions extends SentraceOptions {
+  projectSlug?: string;
+  projectName?: string;
+  databaseUrl?: string;
+  pool?: PgPoolLike;
+  autoMigrate?: boolean;
+  publicBaseUrl?: string;
+  remoteEnvironments?: RemoteEnvironmentConfig[];
+}
+
+export interface ConfiguredServerState {
+  pool: PgPoolLike | null;
+  project: EnsuredProject | null;
+  environment: string;
+  release: string | null;
+  publicBaseUrl: string | null;
+  remoteEnvironments: RemoteEnvironmentConfig[];
+}
+
+let currentState: ConfiguredServerState = {
+  pool: null,
+  project: null,
+  environment: "production",
+  release: null,
+  publicBaseUrl: null,
+  remoteEnvironments: []
+};
+
+export function getConfiguredServerState(): ConfiguredServerState {
+  return currentState;
+}
+
+export function setConfiguredServerState(next: ConfiguredServerState): void {
+  currentState = next;
+}
+
+export function resetConfiguredServerState(): void {
+  currentState = {
+    pool: null,
+    project: null,
+    environment: "production",
+    release: null,
+    publicBaseUrl: null,
+    remoteEnvironments: []
+  };
+}
+
+export function detectServerEnvironment(explicitEnv?: string | null): string {
+  if (typeof explicitEnv === "string" && explicitEnv.trim()) {
+    return explicitEnv.trim();
+  }
+  if (typeof process !== "undefined" && process.env && process.env.NODE_ENV) {
+    const trimmed = process.env.NODE_ENV.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return "production";
+}
+
+export function detectServerRelease(explicitRelease?: string | null): string | null {
+  if (typeof explicitRelease === "string" && explicitRelease.trim()) {
+    return explicitRelease.trim();
+  }
+  if (typeof process !== "undefined" && process.env) {
+    const candidates = [
+      process.env.APP_RELEASE,
+      process.env.GIT_COMMIT_SHA,
+      process.env.VERCEL_GIT_COMMIT_SHA,
+      process.env.npm_package_version
+    ];
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim()) {
+        return c.trim();
+      }
+    }
+  }
+  return null;
+}
+
+export function createInProcessTransport(pool: PgPoolLike, projectId: number): Transport {
+  const pending = new Set<Promise<unknown>>();
+
+  const send = (envelope: string): Promise<TransportMakeRequestResponse> => {
+    const work = Promise.resolve()
+      .then(async () => {
+        const parsed = parseSentryEnvelope(envelope);
+        for (const rawEvent of parsed.events) {
+          const normalized = normalizeAndSanitizeEvent(rawEvent, projectId, "in_process");
+          await persistNormalizedEvent(pool, projectId, normalized, "in_process");
+        }
+        return { statusCode: 200 };
+      })
+      .catch((_err) => ({ statusCode: 500 }));
+
+    pending.add(work);
+    void work.then(
+      () => {
+        pending.delete(work);
+      },
+      () => {
+        pending.delete(work);
+      }
+    );
+    return work;
+  };
+
+  const flush = async (timeout = 2000): Promise<boolean> => {
+    if (pending.size === 0) {
+      return true;
+    }
+    const settled = Array.from(pending).map((p) =>
+      p.then(
+        () => undefined,
+        () => undefined
+      )
+    );
+    const allDone = Promise.all(settled).then(() => true);
+    if (timeout <= 0) {
+      return allDone;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeout);
+    });
+    const res = await Promise.race([allDone, timedOut]);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    return res;
+  };
+
+  return { send, flush };
+}
+
+export async function initializeSelfHostedRuntime(
+  options: SentraceConfigureOptions = {}
+): Promise<{
+  state: ConfiguredServerState;
+  syntheticDsn: string | null;
+  transportFactory?: () => Transport;
+}> {
+  const environment = detectServerEnvironment(options.environment);
+  const release = detectServerRelease(options.release);
+  const publicBaseUrl =
+    typeof options.publicBaseUrl === "string" && options.publicBaseUrl.trim()
+      ? options.publicBaseUrl.trim().replace(/\/+$/, "")
+      : null;
+  const remoteEnvironments = options.remoteEnvironments ? [...options.remoteEnvironments] : [];
+
+  const envDbUrl =
+    typeof process !== "undefined" && process.env && process.env.DATABASE_URL
+      ? process.env.DATABASE_URL.trim()
+      : "";
+  const databaseUrl =
+    typeof options.databaseUrl === "string" && options.databaseUrl.trim()
+      ? options.databaseUrl.trim()
+      : envDbUrl;
+
+  const pool = options.pool ? options.pool : databaseUrl ? createPgPool(databaseUrl) : null;
+
+  if (!pool) {
+    const state: ConfiguredServerState = {
+      pool: null,
+      project: null,
+      environment,
+      release,
+      publicBaseUrl,
+      remoteEnvironments
+    };
+    setConfiguredServerState(state);
+    return { state, syntheticDsn: null };
+  }
+
+  if (options.autoMigrate) {
+    await ensureSchema(pool);
+  }
+
+  const slug =
+    (typeof options.projectSlug === "string" && options.projectSlug.trim()) ||
+    (typeof options.projectName === "string" && options.projectName.trim()) ||
+    "app";
+  const project = await ensureProjectAndKey(pool, slug, options.projectName);
+
+  const state: ConfiguredServerState = {
+    pool,
+    project,
+    environment,
+    release,
+    publicBaseUrl,
+    remoteEnvironments
+  };
+  setConfiguredServerState(state);
+
+  const syntheticDsn = `https://${project.publicKey}@localhost/sentrace/${project.projectId}`;
+  return {
+    state,
+    syntheticDsn,
+    transportFactory: () => createInProcessTransport(pool, project.projectId)
+  };
+}

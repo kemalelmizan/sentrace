@@ -207,6 +207,28 @@ function getSentraceMetaProps(options                      = {})                
   return tags;
 }
 
+function configure(options                  = {})                                   {
+  return Promise.resolve(init(options));
+}
+
+function SentraceMetaTags(
+  _props                        = {}
+)                                    {
+  return Promise.resolve(null);
+}
+
+const handlers = {
+  async GET(_request         )                    {
+    return new Response(JSON.stringify({ error: "Not available in browser runtime" }), { status: 501 });
+  },
+  async POST(_request         )                    {
+    return new Response(JSON.stringify({ error: "Not available in browser runtime" }), { status: 501 });
+  },
+  async OPTIONS(_request         )                    {
+    return new Response(null, { status: 204 });
+  }
+};
+
 function captureRouterTransitionStart(
   url        ,
   navigationType = "push",
@@ -293,6 +315,9 @@ const SentraceNextjsClient = {
   flush,
   close,
   resetClient,
+  configure,
+  SentraceMetaTags,
+  handlers,
   captureRequestError,
   captureRouterTransitionStart,
   captureNextError,
