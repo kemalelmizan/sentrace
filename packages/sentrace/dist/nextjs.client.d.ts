@@ -27,19 +27,69 @@ export interface SessionLike {
   name?: string | null;
 }
 
+export interface NextRequestInfo {
+  path: string;
+  method?: string;
+  headers?: HeaderInput;
+}
+
+export interface NextRequestErrorContext {
+  routerKind: string;
+  routePath: string;
+  routeType: string;
+  renderSource?: string;
+  revalidateReason?: string;
+}
+
+export interface CaptureRequestErrorOptions {
+  captureControlFlowErrors?: boolean;
+  flushTimeout?: number;
+}
+
+export interface RouterTransitionEvent {
+  id?: string;
+  timestamp?: number;
+  fromRoutes?: string[];
+  prefetchIntent?: string;
+  [key: string]: unknown;
+}
+
+export interface SentraceMetaTag {
+  name: string;
+  content: string;
+}
+
+export interface SentraceMetaOptions {
+  dsn?: string | null;
+  environment?: string | null;
+  release?: string | null;
+  requestId?: string | null;
+}
+
 export declare function resolveRequestId(headers?: HeaderInput): string;
 export declare function propagateRequestId(
   headers: { set(name: string, value: string): void } | Record<string, string>,
   requestId?: string
 ): string;
+export declare function extractErrorDigest(error: unknown): string | undefined;
 export declare function isNextControlFlowError(error: unknown): boolean;
 export declare function scrubRequestHeaders(
   headers: HeaderInput,
   allowFields?: string[]
 ): Record<string, string>;
 export declare function mapSessionUser(session: SessionLike | null | undefined): User | null;
+export declare function getSentraceMetaProps(options?: SentraceMetaOptions): SentraceMetaTag[];
 export declare function setUserFromSession(session: SessionLike | null | undefined): void;
-
-
-export declare function captureRouterTransitionStart(url: string, navigationType?: string): void;
+export declare function captureRouterTransitionStart(
+  url: string,
+  navigationType?: string,
+  event?: RouterTransitionEvent
+): void;
 export declare function captureNextError(error: unknown, captureContext?: CaptureContext): string;
+export declare function captureRequestError(
+  error: unknown,
+  request: NextRequestInfo,
+  context: NextRequestErrorContext,
+  options?: CaptureRequestErrorOptions
+): Promise<void>;
+

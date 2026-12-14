@@ -37,26 +37,43 @@ import {
 } from "./dsn.ts";
 import { generateEventId, serializeEnvelope } from "./envelope.ts";
 import {
+  extractErrorDigest,
+  getSentraceMetaProps,
   isNextControlFlowError,
   mapSessionUser,
   propagateRequestId,
-  resolveRequestId
+  resolveRequestId,
+  scrubRequestHeaders
 } from "./nextjs-shared.ts";
-import type { SessionLike } from "./nextjs-shared.ts";
+import type {
+  CaptureRequestErrorOptions,
+  NextRequestErrorContext,
+  NextRequestInfo,
+  RouterTransitionEvent,
+  SessionLike
+} from "./nextjs-shared.ts";
 import { ErrorBoundary, withErrorBoundary } from "./react.ts";
 import { Scope } from "./scope.ts";
 import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
 import { createBrowserTransport } from "./transport.ts";
 import type { CaptureContext } from "./types.ts";
 
-export function captureRouterTransitionStart(url: string, navigationType = "push"): void {
+export function captureRouterTransitionStart(
+  url: string,
+  navigationType = "push",
+  event?: RouterTransitionEvent
+): void {
+  const data: Record<string, unknown> = {
+    to: scrubUrl(url),
+    navigationType
+  };
+  if (event && Array.isArray(event.fromRoutes) && typeof event.fromRoutes[0] === "string") {
+    data.from = scrubUrl(event.fromRoutes[0]);
+  }
   addBreadcrumb({
     type: "navigation",
     category: "navigation",
-    data: {
-      to: scrubUrl(url),
-      navigationType
-    }
+    data
   });
 }
 
@@ -65,10 +82,7 @@ export function captureNextError(error: unknown, captureContext?: CaptureContext
   if (!client) {
     return "";
   }
-  const digest =
-    error && typeof error === "object" && typeof (error as { digest?: unknown }).digest === "string"
-      ? (error as { digest: string }).digest
-      : undefined;
+  const digest = extractErrorDigest(error);
 
   return withScope((scope) => {
     if (digest) {
@@ -83,6 +97,15 @@ export function captureNextError(error: unknown, captureContext?: CaptureContext
       mechanismType: "nextjs.error_boundary"
     });
   });
+}
+
+export function captureRequestError(
+  _error: unknown,
+  _request: NextRequestInfo,
+  _context: NextRequestErrorContext,
+  _options?: CaptureRequestErrorOptions
+): Promise<void> {
+  return Promise.resolve();
 }
 
 export function setUserFromSession(session: SessionLike | null | undefined): void {
@@ -123,7 +146,10 @@ export {
   resetClient,
   resolveRequestId,
   propagateRequestId,
+  getSentraceMetaProps,
+  extractErrorDigest,
   isNextControlFlowError,
+  scrubRequestHeaders,
   mapSessionUser,
   parseDsn,
   formatPublicDsn,

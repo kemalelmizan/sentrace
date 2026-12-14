@@ -1,3 +1,4 @@
+import { formatPublicDsn, parseDsn } from "./dsn.ts";
 import { generateEventId } from "./envelope.ts";
 import type { User } from "./types.ts";
 
@@ -22,6 +23,45 @@ export interface SessionLike {
   id?: string | number | null;
   email?: string | null;
   name?: string | null;
+}
+
+export interface NextRequestInfo {
+  path: string;
+  method?: string;
+  headers?: HeaderInput;
+}
+
+export interface NextRequestErrorContext {
+  routerKind: string;
+  routePath: string;
+  routeType: string;
+  renderSource?: string;
+  revalidateReason?: string;
+}
+
+export interface CaptureRequestErrorOptions {
+  captureControlFlowErrors?: boolean;
+  flushTimeout?: number;
+}
+
+export interface RouterTransitionEvent {
+  id?: string;
+  timestamp?: number;
+  fromRoutes?: string[];
+  prefetchIntent?: string;
+  [key: string]: unknown;
+}
+
+export interface SentraceMetaTag {
+  name: string;
+  content: string;
+}
+
+export interface SentraceMetaOptions {
+  dsn?: string | null;
+  environment?: string | null;
+  release?: string | null;
+  requestId?: string | null;
 }
 
 const SENSITIVE_HEADER_NAMES = new Set([
@@ -83,12 +123,21 @@ export function propagateRequestId(
   return resolved;
 }
 
-export function isNextControlFlowError(error: unknown): boolean {
+export function extractErrorDigest(error: unknown): string | undefined {
   if (!error || typeof error !== "object") {
-    return false;
+    return undefined;
   }
   const digest = (error as { digest?: unknown }).digest;
   if (typeof digest !== "string") {
+    return undefined;
+  }
+  const trimmed = digest.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+export function isNextControlFlowError(error: unknown): boolean {
+  const digest = extractErrorDigest(error);
+  if (!digest) {
     return false;
   }
   return (
@@ -155,4 +204,24 @@ export function mapSessionUser(session: SessionLike | null | undefined): User | 
     user.username = username;
   }
   return Object.keys(user).length > 0 ? user : null;
+}
+
+export function getSentraceMetaProps(options: SentraceMetaOptions = {}): SentraceMetaTag[] {
+  const tags: SentraceMetaTag[] = [];
+  if (options.dsn) {
+    const parsed = parseDsn(options.dsn);
+    if (parsed) {
+      tags.push({ name: "sentrace-dsn", content: formatPublicDsn(parsed) });
+    }
+  }
+  if (options.environment && options.environment.trim()) {
+    tags.push({ name: "sentrace-environment", content: options.environment.trim() });
+  }
+  if (options.release && options.release.trim()) {
+    tags.push({ name: "sentrace-release", content: options.release.trim() });
+  }
+  if (options.requestId && options.requestId.trim()) {
+    tags.push({ name: "sentrace-request-id", content: options.requestId.trim() });
+  }
+  return tags;
 }

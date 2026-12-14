@@ -57,7 +57,7 @@ module.exports = { Component: Component, createElement: function() { return {}; 
   };
 }
 
-test("sentrace/nextjs client records navigation breadcrumbs, captures global-error digests, and exports React ErrorBoundary", async () => {
+test("sentrace/nextjs client records navigation breadcrumbs (including Next.js 16 fromRoutes), captures global-error digests, and exports React ErrorBoundary", async () => {
   const harness = createNextClientHarness();
   try {
     const SentraceNextClient = await import(
@@ -82,7 +82,10 @@ test("sentrace/nextjs client records navigation breadcrumbs, captures global-err
       })
     });
 
-    SentraceNextClient.captureRouterTransitionStart("/cards/42?token=secret", "push");
+    SentraceNextClient.captureRouterTransitionStart("/cards/42?token=secret", "push", {
+      id: "nav-1",
+      fromRoutes: ["/cards?secret=abc"]
+    });
     SentraceNextClient.setUserFromSession({
       user: { id: "usr_9", email: "user@example.com", name: "Kemal" }
     });
@@ -101,6 +104,7 @@ test("sentrace/nextjs client records navigation breadcrumbs, captures global-err
     assert.equal(event.exception.values[0].mechanism.handled, false);
     assert.equal(event.breadcrumbs.values[0].type, "navigation");
     assert.equal(event.breadcrumbs.values[0].data.to, "/cards/42?token=[REDACTED]");
+    assert.equal(event.breadcrumbs.values[0].data.from, "/cards?secret=[REDACTED]");
     assert.equal(event.breadcrumbs.values[0].data.navigationType, "push");
     assert.deepEqual(event.user, {
       id: "usr_9",
@@ -108,13 +112,62 @@ test("sentrace/nextjs client records navigation breadcrumbs, captures global-err
       username: "Kemal"
     });
 
+    await SentraceNextClient.captureRequestError(
+      renderErr,
+      { path: "/cards", method: "GET" },
+      { routerKind: "App Router", routePath: "/cards", routeType: "render" }
+    );
+
     assert.equal(typeof SentraceNextClient.ErrorBoundary, "function");
     assert.equal(typeof SentraceNextClient.withErrorBoundary, "function");
     assert.equal(typeof cjsNextClient.captureNextError, "function");
     assert.equal(typeof cjsNextClient.captureRouterTransitionStart, "function");
+    assert.equal(typeof cjsNextClient.captureRequestError, "function");
 
     SentraceNextClient.resetClient();
   } finally {
+    harness.cleanup();
+  }
+});
+
+test("init({ dsn: '' }) treats empty/whitespace strings as unset and falls back to <meta name='sentrace-dsn'>", async () => {
+  const harness = createNextClientHarness();
+  const prevDocument = globalThis.document;
+  try {
+    globalThis.document = {
+      querySelector(selector) {
+        if (selector === 'meta[name="sentrace-dsn"]') {
+          return { getAttribute: () => "https://meta_pub@errors.example.com/sentrace/9" };
+        }
+        if (selector === 'meta[name="sentrace-environment"]') {
+          return { getAttribute: () => "staging" };
+        }
+        if (selector === 'meta[name="sentrace-release"]') {
+          return { getAttribute: () => "meta-rel-1" };
+        }
+        return null;
+      }
+    };
+
+    const SentraceNextClient = await import(
+      pathToFileURL(path.join(harness.pkgDir, "dist/nextjs.client.mjs")).href
+    );
+    SentraceNextClient.resetClient();
+
+    const cfg = SentraceNextClient.init({
+      dsn: "   ",
+      release: "",
+      autoInstrumentBrowser: false
+    });
+
+    assert.equal(cfg.dsn, "https://meta_pub@errors.example.com/sentrace/9");
+    assert.equal(cfg.environment, "staging");
+    assert.equal(cfg.release, "meta-rel-1");
+    assert.equal(SentraceNextClient.isEnabled(), true);
+
+    SentraceNextClient.resetClient();
+  } finally {
+    globalThis.document = prevDocument;
     harness.cleanup();
   }
 });

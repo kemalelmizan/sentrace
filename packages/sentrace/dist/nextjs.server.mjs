@@ -15,6 +15,7 @@ import {
   parseStackFrames,
   extractExceptionChain
 } from "./index.mjs";
+import { ErrorBoundary, withErrorBoundary } from "./react.mjs";
 
 const SENSITIVE_HEADER_NAMES = new Set([
   "authorization",
@@ -75,12 +76,21 @@ function propagateRequestId(
   return resolved;
 }
 
-function isNextControlFlowError(error         )          {
+function extractErrorDigest(error         )                     {
   if (!error || typeof error !== "object") {
-    return false;
+    return undefined;
   }
   const digest = (error                        ).digest;
   if (typeof digest !== "string") {
+    return undefined;
+  }
+  const trimmed = digest.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isNextControlFlowError(error         )          {
+  const digest = extractErrorDigest(error);
+  if (!digest) {
     return false;
   }
   return (
@@ -147,6 +157,26 @@ function mapSessionUser(session                                )              {
     user.username = username;
   }
   return Object.keys(user).length > 0 ? user : null;
+}
+
+function getSentraceMetaProps(options                      = {})                    {
+  const tags                    = [];
+  if (options.dsn) {
+    const parsed = parseDsn(options.dsn);
+    if (parsed) {
+      tags.push({ name: "sentrace-dsn", content: formatPublicDsn(parsed) });
+    }
+  }
+  if (options.environment && options.environment.trim()) {
+    tags.push({ name: "sentrace-environment", content: options.environment.trim() });
+  }
+  if (options.release && options.release.trim()) {
+    tags.push({ name: "sentrace-release", content: options.release.trim() });
+  }
+  if (options.requestId && options.requestId.trim()) {
+    tags.push({ name: "sentrace-request-id", content: options.requestId.trim() });
+  }
+  return tags;
 }
 
 function createServerTransport(endpointUrl        )            {
@@ -262,9 +292,19 @@ class ServerClient {
 
   constructor(options                 , scope       ) {
     this.closed = false;
-    const resolvedDsn = options.dsn !== undefined ? options.dsn : null;
-    const resolvedEnv = serverCoalesce(options.environment, "production");
-    const resolvedRelease = options.release !== undefined ? options.release : null;
+    const normalizeServerString = (val                           )                            => {
+      if (typeof val !== "string") {
+        return val;
+      }
+      const trimmed = val.trim();
+      return trimmed ? trimmed : undefined;
+    };
+    const optDsn = normalizeServerString(options.dsn);
+    const optEnv = normalizeServerString(options.environment);
+    const optRelease = normalizeServerString(options.release);
+    const resolvedDsn = optDsn !== undefined ? optDsn : null;
+    const resolvedEnv = typeof optEnv === "string" ? optEnv : "production";
+    const resolvedRelease = optRelease !== undefined ? optRelease : null;
 
     this.options = options;
     this.redactFields = options.redactFields ? [...options.redactFields] : [];
@@ -424,7 +464,7 @@ class ServerClient {
       platform: "javascript",
       environment: this.config.environment,
       sdk: {
-        name: SDK_NAME,
+        name: "sentrace.javascript.nextjs",
         version: VERSION
       },
       ...partialEvent
@@ -657,12 +697,57 @@ function setUserFromSession(session                                )       {
   serverSetUser(mapSessionUser(session));
 }
 
-function captureRequestError(
+function clearBreadcrumbs()       {
+  getServerCurrentScope().clearBreadcrumbs();
+}
+
+function captureRouterTransitionStart(
+  url        ,
+  navigationType = "push",
+  event
+)       {
+  const data                          = {
+    to: scrubUrl(url),
+    navigationType
+  };
+  if (event && Array.isArray(event.fromRoutes) && typeof event.fromRoutes[0] === "string") {
+    data.from = scrubUrl(event.fromRoutes[0]);
+  }
+  serverAddBreadcrumb({
+    type: "navigation",
+    category: "navigation",
+    data
+  });
+}
+
+function captureNextError(error         , captureContext                 )         {
+  const client = getServerClient();
+  if (!client) {
+    return "";
+  }
+  const digest = extractErrorDigest(error);
+
+  return serverWithScope((scope) => {
+    if (digest) {
+      scope.setTag("nextjs_digest", digest);
+      scope.setExtra("digest", digest);
+    }
+    if (captureContext) {
+      scope.applyCaptureContext(captureContext);
+    }
+    return client.captureExceptionWithMeta(error, scope, undefined, {
+      handled: false,
+      mechanismType: "nextjs.error_boundary"
+    });
+  });
+}
+
+async function captureRequestError(
   error         ,
   request                 ,
   context                         ,
   options
-)       {
+)                {
   const client = getServerClient();
   if (!client) {
     return;
@@ -675,6 +760,12 @@ function captureRequestError(
     const reqId = resolveRequestId(request ? request.headers : undefined);
     if (reqId) {
       scope.setTag("request_id", reqId);
+    }
+
+    const digest = extractErrorDigest(error);
+    if (digest) {
+      scope.setTag("nextjs_digest", digest);
+      scope.setExtra("digest", digest);
     }
 
     const nextContext                          = {
@@ -696,6 +787,9 @@ function captureRequestError(
     if (context.routerKind) {
       scope.setTag("nextjs.router", context.routerKind);
     }
+    if (context.routeType) {
+      scope.setTag("nextjs.route_type", context.routeType);
+    }
 
     const scrubbedUrl = request && request.path ? scrubUrl(request.path) : undefined;
     const scrubbedHeaders = scrubRequestHeaders(request ? request.headers : undefined);
@@ -710,6 +804,9 @@ function captureRequestError(
       }
     });
   });
+
+  const timeout = options && options.flushTimeout !== undefined ? options.flushTimeout : 2000;
+  await client.flush(timeout);
 }
 
 const init = serverInit;
@@ -739,6 +836,8 @@ const SentraceNextjsServer = {
   SDK_CLIENT,
   ServerClient,
   Scope,
+  ErrorBoundary,
+  withErrorBoundary,
   init,
   getClient,
   isInitialized,
@@ -751,6 +850,7 @@ const SentraceNextjsServer = {
   captureMessage,
   captureEvent,
   addBreadcrumb,
+  clearBreadcrumbs,
   setTag,
   setTags,
   setUser,
@@ -761,9 +861,13 @@ const SentraceNextjsServer = {
   close,
   resetServerClient,
   captureRequestError,
+  captureRouterTransitionStart,
+  captureNextError,
   setUserFromSession,
   resolveRequestId,
   propagateRequestId,
+  getSentraceMetaProps,
+  extractErrorDigest,
   isNextControlFlowError,
   scrubRequestHeaders,
   mapSessionUser,
@@ -786,6 +890,8 @@ export {
   SDK_CLIENT,
   ServerClient,
   Scope,
+  ErrorBoundary,
+  withErrorBoundary,
   init,
   getClient,
   isInitialized,
@@ -798,6 +904,7 @@ export {
   captureMessage,
   captureEvent,
   addBreadcrumb,
+  clearBreadcrumbs,
   setTag,
   setTags,
   setUser,
@@ -808,9 +915,13 @@ export {
   close,
   resetServerClient,
   captureRequestError,
+  captureRouterTransitionStart,
+  captureNextError,
   setUserFromSession,
   resolveRequestId,
   propagateRequestId,
+  getSentraceMetaProps,
+  extractErrorDigest,
   isNextControlFlowError,
   scrubRequestHeaders,
   mapSessionUser,

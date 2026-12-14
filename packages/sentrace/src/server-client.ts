@@ -89,9 +89,19 @@ export class ServerClient {
 
   constructor(options: SentraceOptions, scope: Scope) {
     this.closed = false;
-    const resolvedDsn = options.dsn !== undefined ? options.dsn : null;
-    const resolvedEnv = serverCoalesce(options.environment, "production");
-    const resolvedRelease = options.release !== undefined ? options.release : null;
+    const normalizeServerString = (val: string | null | undefined): string | null | undefined => {
+      if (typeof val !== "string") {
+        return val;
+      }
+      const trimmed = val.trim();
+      return trimmed ? trimmed : undefined;
+    };
+    const optDsn = normalizeServerString(options.dsn);
+    const optEnv = normalizeServerString(options.environment);
+    const optRelease = normalizeServerString(options.release);
+    const resolvedDsn = optDsn !== undefined ? optDsn : null;
+    const resolvedEnv = typeof optEnv === "string" ? optEnv : "production";
+    const resolvedRelease = optRelease !== undefined ? optRelease : null;
 
     this.options = options;
     this.redactFields = options.redactFields ? [...options.redactFields] : [];
@@ -251,7 +261,7 @@ export class ServerClient {
       platform: "javascript",
       environment: this.config.environment,
       sdk: {
-        name: SDK_NAME,
+        name: "sentrace.javascript.nextjs",
         version: VERSION
       },
       ...partialEvent

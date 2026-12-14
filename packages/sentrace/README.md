@@ -190,10 +190,12 @@ import { captureNextError } from "sentrace/nextjs";
 
 export default function GlobalError({
   error,
-  reset
+  reset,
+  retry
 }: {
   error: Error & { digest?: string };
   reset: () => void;
+  retry?: () => void;
 }) {
   useEffect(() => {
     captureNextError(error);
@@ -203,7 +205,7 @@ export default function GlobalError({
     <html>
       <body>
         <h2>Something went wrong</h2>
-        <button type="button" onClick={reset}>
+        <button type="button" onClick={() => (retry ? retry() : reset())}>
           Try again
         </button>
       </body>
@@ -229,7 +231,7 @@ export function proxy(request: NextRequest) {
 }
 ```
 
-Use `setUserFromSession(session)` in a server handler or client effect to map `{ user: { id, email, name } }` (or `null` on sign-out) onto the active Sentrace scope.
+Use `setUserFromSession(session)` in a server handler or client effect to map `{ user: { id, email, name } }` (or `null` on sign-out) onto the active Sentrace scope. For Docker `output: "standalone"` deployments without build-time `NEXT_PUBLIC_*` env vars, use `getSentraceMetaProps({ dsn: process.env.SENTRACE_DSN, environment: process.env.NODE_ENV, release: process.env.APP_RELEASE })` in a Server Component layout to render `<meta name="sentrace-*" />` tags at runtime (and pass `dsn: process.env.NEXT_PUBLIC_SENTRACE_DSN` in `instrumentation-client.ts` — empty strings automatically fall back to `<meta>`).
 
 ## License
 

@@ -9,13 +9,22 @@ import {
 } from "./dsn.ts";
 import { generateEventId, serializeEnvelope } from "./envelope.ts";
 import {
+  extractErrorDigest,
+  getSentraceMetaProps,
   isNextControlFlowError,
   mapSessionUser,
   propagateRequestId,
   resolveRequestId,
   scrubRequestHeaders
 } from "./nextjs-shared.ts";
-import type { HeaderInput, SessionLike } from "./nextjs-shared.ts";
+import type {
+  CaptureRequestErrorOptions,
+  NextRequestErrorContext,
+  NextRequestInfo,
+  RouterTransitionEvent,
+  SessionLike
+} from "./nextjs-shared.ts";
+import { ErrorBoundary, withErrorBoundary } from "./react.ts";
 import { Scope } from "./scope.ts";
 import {
   ServerClient,
@@ -43,35 +52,63 @@ import {
 } from "./server-client.ts";
 import { createServerTransport } from "./server-transport.ts";
 import { extractExceptionChain, isInAppFilename, parseStackFrames, parseStackLine } from "./stacktrace.ts";
-
-export interface NextRequestInfo {
-  path: string;
-  method?: string;
-  headers?: HeaderInput;
-}
-
-export interface NextRequestErrorContext {
-  routerKind: string;
-  routePath: string;
-  routeType: string;
-  renderSource?: string;
-  revalidateReason?: string;
-}
-
-export interface CaptureRequestErrorOptions {
-  captureControlFlowErrors?: boolean;
-}
+import type { CaptureContext } from "./types.ts";
 
 export function setUserFromSession(session: SessionLike | null | undefined): void {
   serverSetUser(mapSessionUser(session));
 }
 
-export function captureRequestError(
+export function clearBreadcrumbs(): void {
+  getServerCurrentScope().clearBreadcrumbs();
+}
+
+export function captureRouterTransitionStart(
+  url: string,
+  navigationType = "push",
+  event?: RouterTransitionEvent
+): void {
+  const data: Record<string, unknown> = {
+    to: scrubUrl(url),
+    navigationType
+  };
+  if (event && Array.isArray(event.fromRoutes) && typeof event.fromRoutes[0] === "string") {
+    data.from = scrubUrl(event.fromRoutes[0]);
+  }
+  serverAddBreadcrumb({
+    type: "navigation",
+    category: "navigation",
+    data
+  });
+}
+
+export function captureNextError(error: unknown, captureContext?: CaptureContext): string {
+  const client = getServerClient();
+  if (!client) {
+    return "";
+  }
+  const digest = extractErrorDigest(error);
+
+  return serverWithScope((scope) => {
+    if (digest) {
+      scope.setTag("nextjs_digest", digest);
+      scope.setExtra("digest", digest);
+    }
+    if (captureContext) {
+      scope.applyCaptureContext(captureContext);
+    }
+    return client.captureExceptionWithMeta(error, scope, undefined, {
+      handled: false,
+      mechanismType: "nextjs.error_boundary"
+    });
+  });
+}
+
+export async function captureRequestError(
   error: unknown,
   request: NextRequestInfo,
   context: NextRequestErrorContext,
   options?: CaptureRequestErrorOptions
-): void {
+): Promise<void> {
   const client = getServerClient();
   if (!client) {
     return;
@@ -84,6 +121,12 @@ export function captureRequestError(
     const reqId = resolveRequestId(request ? request.headers : undefined);
     if (reqId) {
       scope.setTag("request_id", reqId);
+    }
+
+    const digest = extractErrorDigest(error);
+    if (digest) {
+      scope.setTag("nextjs_digest", digest);
+      scope.setExtra("digest", digest);
     }
 
     const nextContext: Record<string, unknown> = {
@@ -105,6 +148,9 @@ export function captureRequestError(
     if (context.routerKind) {
       scope.setTag("nextjs.router", context.routerKind);
     }
+    if (context.routeType) {
+      scope.setTag("nextjs.route_type", context.routeType);
+    }
 
     const scrubbedUrl = request && request.path ? scrubUrl(request.path) : undefined;
     const scrubbedHeaders = scrubRequestHeaders(request ? request.headers : undefined);
@@ -119,6 +165,9 @@ export function captureRequestError(
       }
     });
   });
+
+  const timeout = options && options.flushTimeout !== undefined ? options.flushTimeout : 2000;
+  await client.flush(timeout);
 }
 
 export {
@@ -127,6 +176,8 @@ export {
   SDK_CLIENT,
   ServerClient,
   Scope,
+  ErrorBoundary,
+  withErrorBoundary,
   serverInit as init,
   getServerClient as getClient,
   serverIsInitialized as isInitialized,
@@ -150,6 +201,8 @@ export {
   resetServerClient,
   resolveRequestId,
   propagateRequestId,
+  getSentraceMetaProps,
+  extractErrorDigest,
   isNextControlFlowError,
   scrubRequestHeaders,
   mapSessionUser,

@@ -62,14 +62,26 @@ export class BrowserClient {
     const useRails = options.railsIntegration !== false;
     const railsMeta = useRails ? readRailsMeta() : {};
 
+    const normalizeOptString = (val: string | null | undefined): string | null | undefined => {
+      if (typeof val !== "string") {
+        return val;
+      }
+      const trimmed = val.trim();
+      return trimmed ? trimmed : undefined;
+    };
+
+    const optDsn = normalizeOptString(options.dsn);
+    const optEnv = normalizeOptString(options.environment);
+    const optRelease = normalizeOptString(options.release);
+
     const resolvedDsn =
-      options.dsn !== undefined ? options.dsn : nullishCoalesce(railsMeta.dsn, null);
+      optDsn !== undefined ? optDsn : nullishCoalesce(railsMeta.dsn, null);
     const resolvedEnv = nullishCoalesce(
-      options.environment,
+      typeof optEnv === "string" ? optEnv : undefined,
       nullishCoalesce(railsMeta.environment, "production")
     );
     const resolvedRelease =
-      options.release !== undefined ? options.release : nullishCoalesce(railsMeta.release, null);
+      optRelease !== undefined ? optRelease : nullishCoalesce(railsMeta.release, null);
 
     this.options = options;
     this.redactFields = options.redactFields ? [...options.redactFields] : [];

@@ -104,12 +104,21 @@ function propagateRequestId(
   return resolved;
 }
 
-function isNextControlFlowError(error         )          {
+function extractErrorDigest(error         )                     {
   if (!error || typeof error !== "object") {
-    return false;
+    return undefined;
   }
   const digest = (error                        ).digest;
   if (typeof digest !== "string") {
+    return undefined;
+  }
+  const trimmed = digest.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isNextControlFlowError(error         )          {
+  const digest = extractErrorDigest(error);
+  if (!digest) {
     return false;
   }
   return (
@@ -178,14 +187,42 @@ function mapSessionUser(session                                )              {
   return Object.keys(user).length > 0 ? user : null;
 }
 
-function captureRouterTransitionStart(url        , navigationType = "push")       {
+function getSentraceMetaProps(options                      = {})                    {
+  const tags                    = [];
+  if (options.dsn) {
+    const parsed = parseDsn(options.dsn);
+    if (parsed) {
+      tags.push({ name: "sentrace-dsn", content: formatPublicDsn(parsed) });
+    }
+  }
+  if (options.environment && options.environment.trim()) {
+    tags.push({ name: "sentrace-environment", content: options.environment.trim() });
+  }
+  if (options.release && options.release.trim()) {
+    tags.push({ name: "sentrace-release", content: options.release.trim() });
+  }
+  if (options.requestId && options.requestId.trim()) {
+    tags.push({ name: "sentrace-request-id", content: options.requestId.trim() });
+  }
+  return tags;
+}
+
+function captureRouterTransitionStart(
+  url        ,
+  navigationType = "push",
+  event
+)       {
+  const data                          = {
+    to: scrubUrl(url),
+    navigationType
+  };
+  if (event && Array.isArray(event.fromRoutes) && typeof event.fromRoutes[0] === "string") {
+    data.from = scrubUrl(event.fromRoutes[0]);
+  }
   addBreadcrumb({
     type: "navigation",
     category: "navigation",
-    data: {
-      to: scrubUrl(url),
-      navigationType
-    }
+    data
   });
 }
 
@@ -194,10 +231,7 @@ function captureNextError(error         , captureContext                 )      
   if (!client) {
     return "";
   }
-  const digest =
-    error && typeof error === "object" && typeof (error                        ).digest === "string"
-      ? (error                      ).digest
-      : undefined;
+  const digest = extractErrorDigest(error);
 
   return withScope((scope) => {
     if (digest) {
@@ -212,6 +246,15 @@ function captureNextError(error         , captureContext                 )      
       mechanismType: "nextjs.error_boundary"
     });
   });
+}
+
+function captureRequestError(
+  _error         ,
+  _request                 ,
+  _context                         ,
+  _options
+)                {
+  return Promise.resolve();
 }
 
 function setUserFromSession(session                                )       {
@@ -250,12 +293,16 @@ const SentraceNextjsClient = {
   flush,
   close,
   resetClient,
+  captureRequestError,
   captureRouterTransitionStart,
   captureNextError,
   setUserFromSession,
   resolveRequestId,
   propagateRequestId,
+  getSentraceMetaProps,
+  extractErrorDigest,
   isNextControlFlowError,
+  scrubRequestHeaders,
   mapSessionUser,
   parseDsn,
   formatPublicDsn,

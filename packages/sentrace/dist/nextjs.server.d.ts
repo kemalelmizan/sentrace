@@ -29,6 +29,8 @@ import {
   parseStackFrames,
   extractExceptionChain
 } from "./index";
+export { ErrorBoundary, withErrorBoundary } from "./react";
+export type { FallbackProps, FallbackRender, ErrorBoundaryProps, ErrorBoundaryState } from "./react";
 
 export {
   VERSION,
@@ -70,30 +72,6 @@ export interface SessionLike {
   name?: string | null;
 }
 
-export declare function resolveRequestId(headers?: HeaderInput): string;
-export declare function propagateRequestId(
-  headers: { set(name: string, value: string): void } | Record<string, string>,
-  requestId?: string
-): string;
-export declare function isNextControlFlowError(error: unknown): boolean;
-export declare function scrubRequestHeaders(
-  headers: HeaderInput,
-  allowFields?: string[]
-): Record<string, string>;
-export declare function mapSessionUser(session: SessionLike | null | undefined): User | null;
-export declare function setUserFromSession(session: SessionLike | null | undefined): void;
-
-
-export interface ServerFrozenClientConfig {
-  readonly enabled: boolean;
-  readonly dsn: string | null;
-  readonly environment: string;
-  readonly release: string | null;
-  readonly sampleRate: number;
-  readonly maxBreadcrumbs: number;
-  readonly maxStackFrames: number;
-}
-
 export interface NextRequestInfo {
   path: string;
   method?: string;
@@ -110,6 +88,65 @@ export interface NextRequestErrorContext {
 
 export interface CaptureRequestErrorOptions {
   captureControlFlowErrors?: boolean;
+  flushTimeout?: number;
+}
+
+export interface RouterTransitionEvent {
+  id?: string;
+  timestamp?: number;
+  fromRoutes?: string[];
+  prefetchIntent?: string;
+  [key: string]: unknown;
+}
+
+export interface SentraceMetaTag {
+  name: string;
+  content: string;
+}
+
+export interface SentraceMetaOptions {
+  dsn?: string | null;
+  environment?: string | null;
+  release?: string | null;
+  requestId?: string | null;
+}
+
+export declare function resolveRequestId(headers?: HeaderInput): string;
+export declare function propagateRequestId(
+  headers: { set(name: string, value: string): void } | Record<string, string>,
+  requestId?: string
+): string;
+export declare function extractErrorDigest(error: unknown): string | undefined;
+export declare function isNextControlFlowError(error: unknown): boolean;
+export declare function scrubRequestHeaders(
+  headers: HeaderInput,
+  allowFields?: string[]
+): Record<string, string>;
+export declare function mapSessionUser(session: SessionLike | null | undefined): User | null;
+export declare function getSentraceMetaProps(options?: SentraceMetaOptions): SentraceMetaTag[];
+export declare function setUserFromSession(session: SessionLike | null | undefined): void;
+export declare function captureRouterTransitionStart(
+  url: string,
+  navigationType?: string,
+  event?: RouterTransitionEvent
+): void;
+export declare function captureNextError(error: unknown, captureContext?: CaptureContext): string;
+export declare function captureRequestError(
+  error: unknown,
+  request: NextRequestInfo,
+  context: NextRequestErrorContext,
+  options?: CaptureRequestErrorOptions
+): Promise<void>;
+
+
+export interface ServerFrozenClientConfig {
+  readonly enabled: boolean;
+  readonly dsn: string | null;
+  readonly environment: string;
+  readonly release: string | null;
+  readonly sampleRate: number;
+  readonly maxBreadcrumbs: number;
+  readonly maxStackFrames: number;
 }
 
 export declare class ServerClient {
@@ -151,6 +188,7 @@ export declare function captureMessage(
 ): string;
 export declare function captureEvent(event: Partial<SentryEvent>, hint?: SentryEventHint): string;
 export declare function addBreadcrumb(breadcrumb: Breadcrumb): void;
+export declare function clearBreadcrumbs(): void;
 export declare function setTag(key: string, value: string | number | boolean): void;
 export declare function setTags(tags: Record<string, string | number | boolean>): void;
 export declare function setUser(user: User | null): void;
@@ -161,9 +199,3 @@ export declare function flush(timeout?: number): Promise<boolean>;
 export declare function close(timeout?: number): Promise<boolean>;
 export declare function resetServerClient(): void;
 export declare function createServerTransport(endpointUrl: string): Transport;
-export declare function captureRequestError(
-  error: unknown,
-  request: NextRequestInfo,
-  context: NextRequestErrorContext,
-  options?: CaptureRequestErrorOptions
-): void;
