@@ -81,8 +81,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "sentrace": "./bin/sentrace.mjs",
-    "sentrace-mcp": "./bin/sentrace-mcp.mjs"
+    "sentrace": "bin/sentrace.mjs",
+    "sentrace-mcp": "bin/sentrace-mcp.mjs"
   },
   "files": [
     "dist",
