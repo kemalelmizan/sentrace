@@ -50,6 +50,31 @@ function extractRequestHost(request: Request, url: URL): string {
   return raw.split(",")[0]!.trim().toLowerCase();
 }
 
+function matchesAllowedHosts(hostCandidate: string, allowedHosts: string[]): boolean {
+  const normalizedHost = hostCandidate.split(",")[0]!.trim().toLowerCase();
+  if (!normalizedHost) {
+    return false;
+  }
+  const hostnameOnly = normalizedHost.split(":")[0]!;
+  for (const allowedRaw of allowedHosts) {
+    if (typeof allowedRaw !== "string") {
+      continue;
+    }
+    const allowed = allowedRaw.trim().toLowerCase();
+    if (!allowed) {
+      continue;
+    }
+    if (allowed.indexOf(":") !== -1) {
+      if (normalizedHost === allowed) {
+        return true;
+      }
+    } else if (normalizedHost === allowed || hostnameOnly === allowed) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isMcpRequestAllowed(
   request: Request,
   url: URL,
@@ -63,28 +88,29 @@ function isMcpRequestAllowed(
       return false;
     }
     if (Array.isArray(mcpConfig.allowedHosts)) {
-      const reqHost = extractRequestHost(request, url);
-      const reqHostname = reqHost.split(":")[0]!;
-      let matched = false;
-      for (const allowedRaw of mcpConfig.allowedHosts) {
-        if (typeof allowedRaw !== "string") {
-          continue;
-        }
-        const allowed = allowedRaw.trim().toLowerCase();
-        if (!allowed) {
-          continue;
-        }
-        if (allowed.indexOf(":") !== -1) {
-          if (reqHost === allowed) {
-            matched = true;
-            break;
+      const appUrlRaw =
+        typeof process !== "undefined" && process.env && process.env.APP_URL
+          ? process.env.APP_URL.trim()
+          : "";
+      if (appUrlRaw) {
+        try {
+          const appHost = new URL(appUrlRaw).host.toLowerCase();
+          if (appHost && !matchesAllowedHosts(appHost, mcpConfig.allowedHosts)) {
+            const rawHostHeader = request.headers.get("host");
+            if (rawHostHeader) {
+              const rawHost = rawHostHeader.split(",")[0]!.trim().toLowerCase();
+              if (rawHost === appHost || rawHost.split(":")[0] === appHost.split(":")[0]) {
+                return false;
+              }
+            }
           }
-        } else if (reqHost === allowed || reqHostname === allowed) {
-          matched = true;
-          break;
+        } catch (_err) {
+          // Ignore malformed APP_URL
         }
       }
-      if (!matched) {
+
+      const reqHost = extractRequestHost(request, url);
+      if (!matchesAllowedHosts(reqHost, mcpConfig.allowedHosts)) {
         return false;
       }
     }

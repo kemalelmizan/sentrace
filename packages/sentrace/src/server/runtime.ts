@@ -6,7 +6,10 @@ import {
   parseSentryEnvelope,
   persistNormalizedEvent
 } from "./ingestion.ts";
-import { parseRemoteEnvironmentsFromEnv } from "./mcp.ts";
+import {
+  normalizeConfiguredRemoteEnvironments,
+  parseRemoteEnvironmentsFromEnv
+} from "./mcp.ts";
 import type { RemoteEnvironmentConfig } from "./mcp.ts";
 import { ensureSchema } from "./schema.ts";
 import type { PgPoolLike } from "./schema.ts";
@@ -26,7 +29,7 @@ export interface SentraceConfigureOptions extends SentraceOptions {
   publicBaseUrl?: string;
   strict?: boolean;
   mcp?: boolean | McpEndpointOptions;
-  remoteEnvironments?: RemoteEnvironmentConfig[];
+  remoteEnvironments?: Array<Partial<RemoteEnvironmentConfig> & { name: string }>;
 }
 
 export interface ConfiguredServerState {
@@ -216,9 +219,7 @@ export async function initializeSelfHostedRuntime(
   const environment = detectServerEnvironment(options.environment);
   const release = detectServerRelease(options.release);
   const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
-  const remoteEnvironments = options.remoteEnvironments
-    ? [...options.remoteEnvironments]
-    : parseRemoteEnvironmentsFromEnv();
+  const remoteEnvironments = normalizeConfiguredRemoteEnvironments(options.remoteEnvironments);
   const mcp = options.mcp;
 
   const baseState: ConfiguredServerState = {

@@ -705,6 +705,30 @@ module.exports = { Pool: MockPgPool };
       assert.equal(res.status, 404, `Expected 404 for ${method} /sentrace/mcp on public host`);
     }
 
+    // D2. X-Forwarded-Host spoofing guard when process.env.APP_URL is a non-allowed public host
+    const prevAppUrl = process.env.APP_URL;
+    process.env.APP_URL = "https://public.idcard.example.com";
+    try {
+      const spoofedRes = await BundleSsrChunk.handlers.POST(
+        new Request("https://public.idcard.example.com/sentrace/mcp", {
+          method: "POST",
+          headers: {
+            host: "public.idcard.example.com",
+            "x-forwarded-host": "admin.idcard.example.com",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" })
+        })
+      );
+      assert.equal(spoofedRes.status, 404, "Forged X-Forwarded-Host on public APP_URL container must be rejected with 404");
+    } finally {
+      if (prevAppUrl === undefined) {
+        delete process.env.APP_URL;
+      } else {
+        process.env.APP_URL = prevAppUrl;
+      }
+    }
+
     const publicEnvRes = await BundleSsrChunk.handlers.POST(
       new Request(
         `https://public.idcard.example.com/sentrace/api/1/envelope?sentry_key=${mockPool.projectKeys[0].public_key}`,
@@ -1000,8 +1024,27 @@ module.exports = { Pool: RepoMockPool };
 
     const dotBinDir = path.join(hostRepoRoot, "node_modules/.bin");
     fs.mkdirSync(dotBinDir, { recursive: true });
+    fs.symlinkSync(storeSentDir, path.join(hostRepoRoot, "node_modules/sentrace"));
     const symlinkBin = path.join(dotBinDir, "sentrace-mcp");
     fs.symlinkSync(path.join(storeSentDir, "bin/sentrace-mcp.mjs"), symlinkBin);
+
+    // Also add src/instrumentation.ts with console.log + Sentrace.configure({ remoteEnvironments }) including a tokenless env
+    fs.mkdirSync(path.join(hostRepoRoot, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(hostRepoRoot, "src/instrumentation.ts"),
+      `import * as Sentrace from "sentrace/nextjs";
+export async function register() {
+  console.log("noisy instrumentation startup log");
+  await Sentrace.configure({
+    projectSlug: "my-app",
+    remoteEnvironments: [
+      { name: "staging", url: "http://127.0.0.1:1/sentrace/mcp", tlsInsecure: true },
+      { name: "unconfigured_blank_token", url: "https://blank.example.com/sentrace/mcp" }
+    ]
+  });
+}
+`
+    );
 
     // 1. Spawn <hostRepoRoot>/node_modules/.bin/sentrace-mcp from emptyHomeCwd with ONLY token env vars!
     const run = spawnSync(process.execPath, [symlinkBin], {
@@ -1012,18 +1055,30 @@ module.exports = { Pool: RepoMockPool };
         SENTRACE_PREPROD_MCP_TOKEN: "snt_mcp_prep_tok_1234567890123456",
         SENTRACE_PREPROD_URL: "https://preprod-app.example.com",
         SENTRACE_PROD_MCP_TOKEN: "snt_mcp_prod_tok_1234567890123456",
+        SENTRACE_QA_MCP_URL: "https://qa-app.example.com",
+        SENTRACE_QA_MCP_TOKEN: "snt_mcp_qa_tok_123456789012345678",
         SENTRACE_MCP_INSECURE_TLS: "1"
       },
       input:
         JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_projects", arguments: {} } }) +
+        "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_environments", arguments: {} } }) +
         "\n",
       encoding: "utf8"
     });
 
     assert.equal(run.status, 0, `stderr: ${run.stderr}`);
-    const localProjectsResp = JSON.parse(run.stdout.trim());
+    assert.ok(run.stderr.includes("noisy instrumentation startup log"), "console.log should redirect to stderr");
+    const rpcLines = run.stdout.trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(rpcLines.length, 2);
     // Proves .env DATABASE_URL ("my_local_db") AND hostRepoRoot/node_modules/pg were both resolved via argv[1] before realpathSync!
-    assert.equal(localProjectsResp.result.structuredContent.projects[0].slug, "my_local_db");
+    assert.equal(rpcLines[0].result.structuredContent.projects[0].slug, "my_local_db");
+    // Proves src/instrumentation.ts register() ran, configured staging URL, and filtered out unconfigured_blank_token!
+    const listedEnvs = rpcLines[1].result.structuredContent.environments;
+    const listedByName = Object.fromEntries(listedEnvs.map((e) => [e.name, e]));
+    assert.equal(listedByName.staging.url, "http://127.0.0.1:1/sentrace/mcp");
+    assert.equal(listedByName.unconfigured_blank_token, undefined);
+    assert.equal(listedByName.qa.url, "https://qa-app.example.com/sentrace/mcp");
 
     // 2. Verify parseRemoteEnvironmentsFromEnv discovered Kamal staging + prod-admin (over prod-public) + pre_prod + insecureTls
     const Sentrace = await import(pathToFileURL(path.join(storeSentDir, "dist/nextjs.server.mjs")).href);

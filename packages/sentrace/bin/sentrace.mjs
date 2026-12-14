@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, "..");
@@ -203,6 +203,59 @@ function requirePool() {
   return createCliPgPool(dbUrl, import.meta.url, projectRoot);
 }
 
+export async function loadAndRunHostInstrumentation(projectRoot) {
+  if (!projectRoot) {
+    return false;
+  }
+  const candidates = [
+    "src/instrumentation.ts",
+    "src/instrumentation.mts",
+    "src/instrumentation.mjs",
+    "src/instrumentation.js",
+    "instrumentation.ts",
+    "instrumentation.mts",
+    "instrumentation.mjs",
+    "instrumentation.js"
+  ];
+  for (const rel of candidates) {
+    const fullPath = path.join(projectRoot, rel);
+    if (!fs.existsSync(fullPath)) {
+      continue;
+    }
+    try {
+      const mod = await import(pathToFileURL(fullPath).href);
+      const regFn =
+        mod && typeof mod.register === "function"
+          ? mod.register
+          : mod && mod.default && typeof mod.default.register === "function"
+          ? mod.default.register
+          : null;
+      if (regFn) {
+        await regFn();
+        return true;
+      }
+    } catch (_err) {
+      // Ignore Next.js-specific or path-alias import failures in standalone Node CLI
+    }
+  }
+  return false;
+}
+
+export function mergeRemoteEnvironmentLists(primary = [], secondary = []) {
+  const byName = new Map();
+  for (const item of primary) {
+    if (item && item.name) {
+      byName.set(item.name.toLowerCase(), item);
+    }
+  }
+  for (const item of secondary) {
+    if (item && item.name && !byName.has(item.name.toLowerCase())) {
+      byName.set(item.name.toLowerCase(), item);
+    }
+  }
+  return Array.from(byName.values());
+}
+
 export async function runStdioMcp(pool, remoteEnvironmentsOverride, options = {}) {
   const projectRoot = options.projectRoot || detectHostProjectRoot();
   const remoteEnvironments =
@@ -297,15 +350,33 @@ Commands:
   }
 
   if (cmd === "mcp") {
+    const origConsoleLog = console.log;
+    console.log = (...logArgs) => {
+      console.error(...logArgs);
+    };
     const projectRoot = detectHostProjectRoot();
+    try {
+      process.chdir(projectRoot);
+    } catch (_err) {
+      // Ignore chdir failure
+    }
     autoLoadProjectDotEnv(projectRoot);
+    await loadAndRunHostInstrumentation(projectRoot);
+    const configuredState = SentraceServer.getConfiguredServerState();
     const dbUrl = (process.env.DATABASE_URL || "").trim();
-    const remoteEnvs = SentraceServer.parseRemoteEnvironmentsFromEnv(undefined, { projectRoot });
-    const pool = tryCreateOptionalPgPool(dbUrl, import.meta.url, projectRoot);
+    const envRemotes = SentraceServer.parseRemoteEnvironmentsFromEnv(undefined, { projectRoot });
+    const remoteEnvs = mergeRemoteEnvironmentLists(
+      configuredState && configuredState.remoteEnvironments ? configuredState.remoteEnvironments : [],
+      envRemotes
+    );
+    const pool =
+      (configuredState && configuredState.pool) ||
+      tryCreateOptionalPgPool(dbUrl, import.meta.url, projectRoot);
     try {
       await runStdioMcp(pool, remoteEnvs, { projectRoot, includeUnconfiguredLocal: true });
     } finally {
-      if (pool) {
+      console.log = origConsoleLog;
+      if (pool && typeof pool.end === "function") {
         await pool.end().catch(() => undefined);
       }
     }

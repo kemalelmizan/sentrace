@@ -1298,6 +1298,7 @@ function parseRemoteEnvironmentsFromEnv(
       return explicitToken.trim();
     }
     const lower = name.toLowerCase();
+    const upperSanitized = name.toUpperCase().replace(/[^A-Z0-9]/g, "_");
     const candidates           = [];
     if (lower === "staging") {
       candidates.push("SENTRACE_STAGING_MCP_TOKEN", "SENTRACE_MCP_TOKEN_STAGING");
@@ -1316,7 +1317,8 @@ function parseRemoteEnvironmentsFromEnv(
         "SENTRACE_MCP_TOKEN_PROD"
       );
     }
-    candidates.push("SENTRACE_MCP_TOKEN_" + name.toUpperCase().replace(/[^A-Z0-9]/g, "_"));
+    candidates.push(`SENTRACE_${upperSanitized}_MCP_TOKEN`);
+    candidates.push(`SENTRACE_MCP_TOKEN_${upperSanitized}`);
     candidates.push("SENTRACE_MCP_TOKEN");
     return firstNonEmptyEnv(envObj, candidates);
   };
@@ -1345,6 +1347,12 @@ function parseRemoteEnvironmentsFromEnv(
         if (!name) {
           continue;
         }
+        const isTlsInsecure =
+          rec.tlsInsecure === true ||
+          rec.tls_insecure === true ||
+          rec.insecureTls === true ||
+          rec.insecure_tls === true ||
+          globalInsecureTls;
         upsert({
           name,
           url: normalizeMcpEndpointUrl(rawUrl),
@@ -1356,7 +1364,8 @@ function parseRemoteEnvironmentsFromEnv(
               : typeof rec.timeout === "number"
               ? rec.timeout * 1000
               : undefined,
-          insecureTls: rec.insecureTls === true || rec.insecure_tls === true || globalInsecureTls,
+          tlsInsecure: isTlsInsecure,
+          insecureTls: isTlsInsecure,
           caCert: typeof rec.caCert === "string" ? rec.caCert : globalCaCert
         });
       }
@@ -1368,6 +1377,12 @@ function parseRemoteEnvironmentsFromEnv(
         }
         const rec = val                           ;
         const rawUrl = typeof rec.url === "string" ? rec.url.trim() : "";
+        const isTlsInsecure =
+          rec.tlsInsecure === true ||
+          rec.tls_insecure === true ||
+          rec.insecureTls === true ||
+          rec.insecure_tls === true ||
+          globalInsecureTls;
         upsert({
           name,
           url: normalizeMcpEndpointUrl(rawUrl),
@@ -1379,7 +1394,8 @@ function parseRemoteEnvironmentsFromEnv(
               : typeof rec.timeout === "number"
               ? rec.timeout * 1000
               : undefined,
-          insecureTls: rec.insecureTls === true || rec.insecure_tls === true || globalInsecureTls,
+          tlsInsecure: isTlsInsecure,
+          insecureTls: isTlsInsecure,
           caCert: typeof rec.caCert === "string" ? rec.caCert : globalCaCert
         });
       }
@@ -1460,20 +1476,82 @@ function parseRemoteEnvironmentsFromEnv(
       continue;
     }
 
-    if (envToken || envUrl || kamalUrl) {
+    if (envToken && (envUrl || kamalUrl)) {
       const roVal = String(envObj[preset.readOnlyKey] || "").toLowerCase();
       upsert({
         name: preset.name,
         url: normalizeMcpEndpointUrl(envUrl || kamalUrl),
         token: envToken,
         readOnly: roVal === "1" || roVal === "true",
+        tlsInsecure: globalInsecureTls,
         insecureTls: globalInsecureTls,
-        caCert: globalCaCert,
-        autoDiscoveredOnly: !envToken && !envUrl && Boolean(kamalUrl)
+        caCert: globalCaCert
       });
     }
   }
 
+  // Also scan arbitrary SENTRACE_<ENV>_MCP_URL + SENTRACE_<ENV>_MCP_TOKEN pairs
+  for (const envKey of Object.keys(envObj)) {
+    const m = envKey.match(/^SENTRACE_([A-Z0-9_]+)_MCP_URL$/);
+    if (!m || !m[1]) {
+      continue;
+    }
+    const rawEnvUpper = m[1];
+    if (
+      rawEnvUpper === "STAGING" ||
+      rawEnvUpper === "PREPROD" ||
+      rawEnvUpper === "PRE_PROD" ||
+      rawEnvUpper === "PROD" ||
+      rawEnvUpper === "PRODUCTION"
+    ) {
+      continue;
+    }
+    const cleanName = rawEnvUpper.toLowerCase();
+    if (byName.has(cleanName)) {
+      continue;
+    }
+    const rawUrl = envObj[envKey];
+    const tok = resolveEnvToken(cleanName);
+    if (rawUrl && rawUrl.trim() && tok) {
+      const roVal = String(envObj[`SENTRACE_${rawEnvUpper}_MCP_READ_ONLY`] || "").toLowerCase();
+      upsert({
+        name: cleanName,
+        url: normalizeMcpEndpointUrl(rawUrl),
+        token: tok,
+        readOnly: roVal === "1" || roVal === "true",
+        tlsInsecure: globalInsecureTls,
+        insecureTls: globalInsecureTls,
+        caCert: globalCaCert
+      });
+    }
+  }
+
+  // Filter out remote environments whose resolved token or URL is empty (matching Rails `next if token.blank?`)
+  return Array.from(byName.values()).filter(
+    (item) => Boolean(item.token && item.token.trim() && item.url && item.url.trim())
+  );
+}
+
+function normalizeConfiguredRemoteEnvironments(
+  explicitRemotes                                                                    ,
+  options                                                                     = {}
+)                            {
+  const fromEnv = parseRemoteEnvironmentsFromEnv(undefined, options);
+  if (!explicitRemotes || explicitRemotes.length === 0) {
+    return fromEnv;
+  }
+  const mergedJson = JSON.stringify(explicitRemotes);
+  const normalizedExplicit = parseRemoteEnvironmentsFromEnv(mergedJson, options);
+  const byName = new Map                                 ();
+  for (const item of normalizedExplicit) {
+    byName.set(item.name.toLowerCase(), item);
+  }
+  for (const item of fromEnv) {
+    const lower = item.name.toLowerCase();
+    if (!byName.has(lower)) {
+      byName.set(lower, item);
+    }
+  }
   return Array.from(byName.values());
 }
 
@@ -1903,7 +1981,7 @@ async function performRemoteMcpPost(
       }
     };
     if (isHttps) {
-      if (env.insecureTls === true) {
+      if (env.tlsInsecure === true || env.insecureTls === true) {
         reqOptions.rejectUnauthorized = false;
       }
       if (caPem) {
@@ -3266,9 +3344,7 @@ async function initializeSelfHostedRuntime(
   const environment = detectServerEnvironment(options.environment);
   const release = detectServerRelease(options.release);
   const publicBaseUrl = detectPublicBaseUrl(options.publicBaseUrl);
-  const remoteEnvironments = options.remoteEnvironments
-    ? [...options.remoteEnvironments]
-    : parseRemoteEnvironmentsFromEnv();
+  const remoteEnvironments = normalizeConfiguredRemoteEnvironments(options.remoteEnvironments);
   const mcp = options.mcp;
 
   const baseState                        = {
@@ -3372,6 +3448,31 @@ function extractRequestHost(request         , url     )         {
   return raw.split(",")[0] .trim().toLowerCase();
 }
 
+function matchesAllowedHosts(hostCandidate        , allowedHosts          )          {
+  const normalizedHost = hostCandidate.split(",")[0] .trim().toLowerCase();
+  if (!normalizedHost) {
+    return false;
+  }
+  const hostnameOnly = normalizedHost.split(":")[0] ;
+  for (const allowedRaw of allowedHosts) {
+    if (typeof allowedRaw !== "string") {
+      continue;
+    }
+    const allowed = allowedRaw.trim().toLowerCase();
+    if (!allowed) {
+      continue;
+    }
+    if (allowed.indexOf(":") !== -1) {
+      if (normalizedHost === allowed) {
+        return true;
+      }
+    } else if (normalizedHost === allowed || hostnameOnly === allowed) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isMcpRequestAllowed(
   request         ,
   url     ,
@@ -3385,28 +3486,29 @@ function isMcpRequestAllowed(
       return false;
     }
     if (Array.isArray(mcpConfig.allowedHosts)) {
-      const reqHost = extractRequestHost(request, url);
-      const reqHostname = reqHost.split(":")[0] ;
-      let matched = false;
-      for (const allowedRaw of mcpConfig.allowedHosts) {
-        if (typeof allowedRaw !== "string") {
-          continue;
-        }
-        const allowed = allowedRaw.trim().toLowerCase();
-        if (!allowed) {
-          continue;
-        }
-        if (allowed.indexOf(":") !== -1) {
-          if (reqHost === allowed) {
-            matched = true;
-            break;
+      const appUrlRaw =
+        typeof process !== "undefined" && process.env && process.env.APP_URL
+          ? process.env.APP_URL.trim()
+          : "";
+      if (appUrlRaw) {
+        try {
+          const appHost = new URL(appUrlRaw).host.toLowerCase();
+          if (appHost && !matchesAllowedHosts(appHost, mcpConfig.allowedHosts)) {
+            const rawHostHeader = request.headers.get("host");
+            if (rawHostHeader) {
+              const rawHost = rawHostHeader.split(",")[0] .trim().toLowerCase();
+              if (rawHost === appHost || rawHost.split(":")[0] === appHost.split(":")[0]) {
+                return false;
+              }
+            }
           }
-        } else if (reqHost === allowed || reqHostname === allowed) {
-          matched = true;
-          break;
+        } catch (_err) {
+          // Ignore malformed APP_URL
         }
       }
-      if (!matched) {
+
+      const reqHost = extractRequestHost(request, url);
+      if (!matchesAllowedHosts(reqHost, mcpConfig.allowedHosts)) {
         return false;
       }
     }
@@ -4249,9 +4351,7 @@ async function configure(
       release: detectServerRelease(options.release),
       publicBaseUrl: detectPublicBaseUrl(options.publicBaseUrl),
       mcp: options.mcp,
-      remoteEnvironments: options.remoteEnvironments
-        ? [...options.remoteEnvironments]
-        : parseRemoteEnvironmentsFromEnv()
+      remoteEnvironments: normalizeConfiguredRemoteEnvironments(options.remoteEnvironments)
     });
     return serverInit({
       ...options,
@@ -4659,6 +4759,7 @@ const SentraceNextjsServer = {
   handleMcpJsonRpc,
   callMcpTool,
   parseRemoteEnvironmentsFromEnv,
+  normalizeConfiguredRemoteEnvironments,
   extractKamalDeployBaseUrl,
   normalizeMcpEndpointUrl,
   MCP_TOOL_DEFINITIONS,

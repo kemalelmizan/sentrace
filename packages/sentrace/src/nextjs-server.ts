@@ -63,6 +63,7 @@ import {
   extractKamalDeployBaseUrl,
   handleMcpJsonRpc,
   issueMcpToken,
+  normalizeConfiguredRemoteEnvironments,
   normalizeMcpEndpointUrl,
   parseRemoteEnvironmentsFromEnv
 } from "./server/mcp.ts";
@@ -199,9 +200,7 @@ export async function configure(
       release: detectServerRelease(options.release),
       publicBaseUrl: detectPublicBaseUrl(options.publicBaseUrl),
       mcp: options.mcp,
-      remoteEnvironments: options.remoteEnvironments
-        ? [...options.remoteEnvironments]
-        : parseRemoteEnvironmentsFromEnv()
+      remoteEnvironments: normalizeConfiguredRemoteEnvironments(options.remoteEnvironments)
     });
     return serverInit({
       ...options,
@@ -587,6 +586,7 @@ export {
   handleMcpJsonRpc,
   callMcpTool,
   parseRemoteEnvironmentsFromEnv,
+  normalizeConfiguredRemoteEnvironments,
   extractKamalDeployBaseUrl,
   normalizeMcpEndpointUrl,
   MCP_TOOL_DEFINITIONS,

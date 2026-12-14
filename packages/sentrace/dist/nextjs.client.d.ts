@@ -90,7 +90,16 @@ export interface SentraceConfigureOptions extends SentraceOptions {
   publicBaseUrl?: string;
   strict?: boolean;
   mcp?: boolean | McpEndpointOptions;
-  remoteEnvironments?: Array<{ name: string; url: string; token?: string }>;
+  remoteEnvironments?: Array<{
+    name: string;
+    url?: string;
+    token?: string;
+    readOnly?: boolean;
+    timeoutMs?: number;
+    tlsInsecure?: boolean;
+    insecureTls?: boolean;
+    caCert?: string;
+  }>;
 }
 
 export interface ReportErrorContext {
