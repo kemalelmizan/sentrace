@@ -26,10 +26,10 @@ const repoRoot = path.resolve(pkgRoot, "../..");
 const require = createRequire(import.meta.url);
 const SentraceCjs = require("../dist/index.cjs");
 
-test("ESM dist/index.mjs exports 0.2.4 and delivers Sentry v7 envelopes end-to-end", async () => {
+test("ESM dist/index.mjs exports 0.2.5 and delivers Sentry v7 envelopes end-to-end", async () => {
   resetClient();
-  assert.equal(VERSION, "0.2.4");
-  assert.equal(SentraceDefault.VERSION, "0.2.4");
+  assert.equal(VERSION, "0.2.5");
+  assert.equal(SentraceDefault.VERSION, "0.2.5");
   assert.equal(getConfig(), null);
   assert.equal(isEnabled(), false);
   assert.equal(lastEventId(), undefined);
@@ -38,7 +38,7 @@ test("ESM dist/index.mjs exports 0.2.4 and delivers Sentry v7 envelopes end-to-e
   const cfg = init({
     dsn: "https://pub123@errors.example.com/sentrace/1",
     environment: "staging",
-    release: "v0.2.4",
+    release: "v0.2.5",
     autoInstrumentBrowser: false,
     railsIntegration: false,
     transport: () => ({
@@ -106,8 +106,8 @@ test("ESM dist/index.mjs exports 0.2.4 and delivers Sentry v7 envelopes end-to-e
 
 test("CommonJS dist/index.cjs exports matching API", async () => {
   SentraceCjs.resetClient();
-  assert.equal(SentraceCjs.VERSION, "0.2.4");
-  assert.equal(SentraceCjs.default.VERSION, "0.2.4");
+  assert.equal(SentraceCjs.VERSION, "0.2.5");
+  assert.equal(SentraceCjs.default.VERSION, "0.2.5");
   assert.equal(SentraceCjs.isEnabled(), false);
   assert.equal(SentraceCjs.lastEventId(), undefined);
 
@@ -160,7 +160,7 @@ test("IIFE dist/sentrace.browser.js attaches window.Sentrace cleanly and matches
 
   vm.runInNewContext(browserCode, sandbox);
   assert.ok(sandbox.Sentrace);
-  assert.equal(sandbox.Sentrace.VERSION, "0.2.4");
+  assert.equal(sandbox.Sentrace.VERSION, "0.2.5");
   assert.equal(sandbox.Sentrace.isEnabled(), false);
 
   const envelopes = [];
@@ -181,4 +181,50 @@ test("IIFE dist/sentrace.browser.js attaches window.Sentrace cleanly and matches
   assert.match(evId, /^[0-9a-f]{32}$/);
   assert.equal(sandbox.Sentrace.lastEventId(), evId);
   assert.equal(envelopes.length, 1);
+});
+
+test("Published package allowlist and source files contain zero secrets, .env/.npmrc files, or local paths", () => {
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
+  assert.deepEqual(pkgJson.files, ["dist", "react", "nextjs", "bin", "LICENSE.txt", "README.md"]);
+
+  const secretPatterns = [
+    { name: "npm token", regex: /\bnpm_[A-Za-z0-9]{20,}\b/ },
+    { name: "GitHub token", regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b/ },
+    { name: "API secret key", regex: /\bsk-(?:live|test|proj|ant)-[A-Za-z0-9_-]{16,}\b/ },
+    { name: "AWS access key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
+    { name: "PEM private key", regex: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
+    { name: "Issued Sentrace MCP hex token", regex: /\bsnt_mcp_[0-9a-f]{48}\b/ },
+    { name: "Non-local Postgres credentials", regex: /\bpostgres(?:ql)?:\/\/[^/\s]+@(?!localhost|127\.0\.0\.1)/i },
+    { name: "Local machine home path", regex: /\/Users\/[A-Za-z0-9._-]+\// }
+  ];
+
+  const walkFiles = (dir, acc = []) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git") {
+        continue;
+      }
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkFiles(full, acc);
+      } else {
+        assert.ok(
+          !/^\.env(?:\..+)?$|^\.npmrc$|\.(?:pem|key)$/i.test(entry.name),
+          `Forbidden credential file present in package: ${full}`
+        );
+        acc.push(full);
+      }
+    }
+    return acc;
+  };
+
+  for (const filePath of walkFiles(pkgRoot)) {
+    const content = fs.readFileSync(filePath, "utf8");
+    for (const { name, regex } of secretPatterns) {
+      assert.equal(
+        regex.test(content),
+        false,
+        `Potential ${name} detected in ${path.relative(pkgRoot, filePath)}`
+      );
+    }
+  }
 });

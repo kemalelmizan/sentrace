@@ -60,8 +60,10 @@ import {
   MCP_TOOL_DEFINITIONS,
   authenticateMcpToken,
   callMcpTool,
+  extractKamalDeployBaseUrl,
   handleMcpJsonRpc,
   issueMcpToken,
+  normalizeMcpEndpointUrl,
   parseRemoteEnvironmentsFromEnv
 } from "./server/mcp.ts";
 import {
@@ -585,6 +587,8 @@ export {
   handleMcpJsonRpc,
   callMcpTool,
   parseRemoteEnvironmentsFromEnv,
+  extractKamalDeployBaseUrl,
+  normalizeMcpEndpointUrl,
   MCP_TOOL_DEFINITIONS,
   resetConfiguredServerState,
   resolveRequestId,

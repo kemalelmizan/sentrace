@@ -15,4 +15,4 @@
 
 - [x] 3.1 Update `packages/sentrace/scripts/build.mjs` and `packages/sentrace/package.json` to emit `dist/nextjs.server.{mjs,cjs,d.ts}`, `dist/nextjs.client.{mjs,cjs,d.ts}`, and `nextjs/` fallback directory with conditional `exports` (`browser` vs. `react-server`/`edge-light`/`node`/`default`) and optional `next >= 15.0.0` `peerDependency`; verify `npm run build && npm test` passes in `packages/sentrace`
 - [x] 3.2 Document `sentrace/nextjs` App Router setup (`instrumentation.ts`, `instrumentation-client.ts`, `app/global-error.tsx`, `proxy.ts`) in `packages/sentrace/README.md`
-- [x] 3.3 Link `packages/sentrace` into `/Users/kemal.elmizan/work/id-card/idcard` (or run `tsc --noEmit` / `next typegen` check against a Next.js 16 App Router fixture) to verify TypeScript resolution and runtime compatibility end-to-end
+- [x] 3.3 Run `tsc --noEmit` against a Next.js 16 App Router fixture to verify TypeScript resolution and runtime compatibility end-to-end

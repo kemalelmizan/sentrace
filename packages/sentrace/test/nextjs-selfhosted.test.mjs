@@ -880,9 +880,12 @@ test("Federated HTTP fan-out (staging/production/all), remote-only sentrace-mcp 
     assert.equal(remoteOnlyRun.status, 0, `stderr: ${remoteOnlyRun.stderr}`);
     const stdoutLines = remoteOnlyRun.stdout.trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(stdoutLines.length, 2);
-    assert.equal(stdoutLines[0].result.serverInfo.version, "0.2.4");
-    assert.equal(stdoutLines[1].result.structuredContent.environments[0].name, "staging");
-    assert.equal(stdoutLines[1].result.structuredContent.environments[0].status, "unreachable");
+    assert.equal(stdoutLines[0].result.serverInfo.version, "0.2.5");
+    const envByName = Object.fromEntries(
+      stdoutLines[1].result.structuredContent.environments.map((e) => [e.name, e.status])
+    );
+    assert.equal(envByName.local, "disconnected");
+    assert.equal(envByName.staging, "unreachable");
 
     // 3. Verify bin/sentrace-mcp.mjs resolves pg via createRequire(import.meta.url) when IDE spawns with cwd = emptyIdeCwd!
     const pgMockDir = path.join(harness.tmpDir, "node_modules/pg");
@@ -931,5 +934,151 @@ module.exports = { Pool: IdeMockPool };
   } finally {
     fs.rmSync(emptyIdeCwd, { recursive: true, force: true });
     harness.cleanup();
+  }
+});
+
+test("Rails-identical .bin/sentrace-mcp auto-detects projectRoot before realpathSync (.pnpm), loads .env, discovers Kamal deploy.*.yml hosts + SENTRACE_*_MCP_TOKEN, and fans out across staging/pre_prod/production/all", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const externalPnpmStore = fs.mkdtempSync(path.join(os.tmpdir(), "sentrace-pnpm-store-"));
+  const hostRepoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sentrace-host-repo-"));
+  const emptyHomeCwd = fs.mkdtempSync(path.join(os.tmpdir(), "sentrace-empty-home-"));
+
+  try {
+    // Place real sentrace package in an EXTERNAL pnpm store directory (outside hostRepoRoot!)
+    const storeSentDir = path.join(externalPnpmStore, "sentrace");
+    fs.mkdirSync(storeSentDir, { recursive: true });
+    fs.cpSync(path.join(pkgRoot, "package.json"), path.join(storeSentDir, "package.json"));
+    fs.cpSync(path.join(pkgRoot, "dist"), path.join(storeSentDir, "dist"), { recursive: true });
+    fs.cpSync(path.join(pkgRoot, "bin"), path.join(storeSentDir, "bin"), { recursive: true });
+    fs.cpSync(path.join(pkgRoot, "react"), path.join(storeSentDir, "react"), { recursive: true });
+    fs.cpSync(path.join(pkgRoot, "nextjs"), path.join(storeSentDir, "nextjs"), { recursive: true });
+
+    // Setup hostRepoRoot with package.json, .env, config/deploy.*.yml, node_modules/pg, and node_modules/.bin/sentrace-mcp symlink -> external store!
+    fs.writeFileSync(
+      path.join(hostRepoRoot, "package.json"),
+      JSON.stringify({ name: "my-nextjs-app", private: true })
+    );
+    fs.writeFileSync(
+      path.join(hostRepoRoot, ".env"),
+      'DATABASE_URL="postgres://localhost:5432/my_local_db"\n'
+    );
+    fs.mkdirSync(path.join(hostRepoRoot, "config"), { recursive: true });
+    fs.writeFileSync(
+      path.join(hostRepoRoot, "config/deploy.staging.yml"),
+      "service: my-app\nproxy:\n  ssl: true\n  host: staging-app.example.com\n"
+    );
+    fs.writeFileSync(
+      path.join(hostRepoRoot, "config/deploy.prod-admin.yml"),
+      "service: my-app-admin\nproxy:\n  ssl: false\n  host: admin-app.example.com\n"
+    );
+    fs.writeFileSync(
+      path.join(hostRepoRoot, "config/deploy.prod-public.yml"),
+      "service: my-app-public\nproxy:\n  ssl: false\n  host: public-app.example.com\n"
+    );
+
+    const hostPgDir = path.join(hostRepoRoot, "node_modules/pg");
+    fs.mkdirSync(hostPgDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(hostPgDir, "package.json"),
+      JSON.stringify({ name: "pg", version: "8.22.0", main: "./index.js" })
+    );
+    fs.writeFileSync(
+      path.join(hostPgDir, "index.js"),
+      `"use strict";
+class RepoMockPool {
+  constructor(opts) { this.opts = opts; }
+  on() {}
+  async query(sql) {
+    if (sql.includes("SELECT 1")) return { rows: [{ ok: 1 }] };
+    return { rows: [{ id: 1, name: "from-dotenv", slug: this.opts.connectionString.split("/").pop(), created_at: "2026-12-14T00:00:00Z" }] };
+  }
+  async end() {}
+}
+module.exports = { Pool: RepoMockPool };
+`
+    );
+
+    const dotBinDir = path.join(hostRepoRoot, "node_modules/.bin");
+    fs.mkdirSync(dotBinDir, { recursive: true });
+    const symlinkBin = path.join(dotBinDir, "sentrace-mcp");
+    fs.symlinkSync(path.join(storeSentDir, "bin/sentrace-mcp.mjs"), symlinkBin);
+
+    // 1. Spawn <hostRepoRoot>/node_modules/.bin/sentrace-mcp from emptyHomeCwd with ONLY token env vars!
+    const run = spawnSync(process.execPath, [symlinkBin], {
+      cwd: emptyHomeCwd,
+      env: {
+        PATH: process.env.PATH,
+        SENTRACE_STAGING_MCP_TOKEN: "snt_mcp_stag_tok_1234567890123456",
+        SENTRACE_PREPROD_MCP_TOKEN: "snt_mcp_prep_tok_1234567890123456",
+        SENTRACE_PREPROD_URL: "https://preprod-app.example.com",
+        SENTRACE_PROD_MCP_TOKEN: "snt_mcp_prod_tok_1234567890123456",
+        SENTRACE_MCP_INSECURE_TLS: "1"
+      },
+      input:
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_projects", arguments: {} } }) +
+        "\n",
+      encoding: "utf8"
+    });
+
+    assert.equal(run.status, 0, `stderr: ${run.stderr}`);
+    const localProjectsResp = JSON.parse(run.stdout.trim());
+    // Proves .env DATABASE_URL ("my_local_db") AND hostRepoRoot/node_modules/pg were both resolved via argv[1] before realpathSync!
+    assert.equal(localProjectsResp.result.structuredContent.projects[0].slug, "my_local_db");
+
+    // 2. Verify parseRemoteEnvironmentsFromEnv discovered Kamal staging + prod-admin (over prod-public) + pre_prod + insecureTls
+    const Sentrace = await import(pathToFileURL(path.join(storeSentDir, "dist/nextjs.server.mjs")).href);
+    const parsedRemotes = Sentrace.parseRemoteEnvironmentsFromEnv(undefined, {
+      projectRoot: hostRepoRoot,
+      env: {
+        SENTRACE_STAGING_MCP_TOKEN: "snt_mcp_stag_tok_1234567890123456",
+        SENTRACE_PREPROD_MCP_TOKEN: "snt_mcp_prep_tok_1234567890123456",
+        SENTRACE_PREPROD_URL: "https://preprod-app.example.com",
+        SENTRACE_PROD_MCP_TOKEN: "snt_mcp_prod_tok_1234567890123456",
+        SENTRACE_MCP_INSECURE_TLS: "1"
+      }
+    });
+
+    const byName = Object.fromEntries(parsedRemotes.map((r) => [r.name, r]));
+    assert.equal(byName.staging.url, "https://staging-app.example.com/sentrace/mcp");
+    assert.equal(byName.staging.insecureTls, true);
+    assert.equal(byName.pre_prod.url, "https://preprod-app.example.com/sentrace/mcp");
+    assert.equal(byName.production.url, "https://admin-app.example.com/sentrace/mcp");
+
+    // 3. Verify callMcpTool routes pre_prod (and alias preprod) + update_issue_status on remote
+    const calledOps = [];
+    const mockFetch = async (url, init) => {
+      const rpc = JSON.parse(String(init.body));
+      calledOps.push({ url: String(url), tool: rpc.params.name, args: rpc.params.arguments });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            structuredContent: {
+              environment: "pre_prod",
+              issue_id: 42,
+              status: "resolved"
+            },
+            isError: false
+          }
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const mutRes = await Sentrace.callMcpTool(
+      { pool: null, remoteEnvironments: parsedRemotes, fetchImpl: mockFetch },
+      "update_issue_status",
+      { environment: "pre_prod", issue_id: 42, status: "resolved" }
+    );
+    assert.equal(mutRes.environment, "pre_prod");
+    assert.equal(mutRes.status, "resolved");
+    assert.equal(calledOps.length, 1);
+    assert.equal(calledOps[0].url, "https://preprod-app.example.com/sentrace/mcp");
+    assert.equal(calledOps[0].tool, "update_issue_status");
+  } finally {
+    fs.rmSync(externalPnpmStore, { recursive: true, force: true });
+    fs.rmSync(hostRepoRoot, { recursive: true, force: true });
+    fs.rmSync(emptyHomeCwd, { recursive: true, force: true });
   }
 });

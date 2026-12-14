@@ -1,7 +1,7 @@
 (function (root) {
   "use strict";
   // --- dsn.ts ---
-  const VERSION = "0.2.4";
+  const VERSION = "0.2.5";
   const SDK_NAME = "sentrace.javascript.browser";
   const SDK_SERVER_NAME = "sentrace.javascript.nextjs";
   const SDK_CLIENT = `sentrace-js/${VERSION}`;

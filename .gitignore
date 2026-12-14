@@ -20,3 +20,9 @@ spec/examples.txt
 node_modules/
 *.tgz
 /gemfiles/*.lock
+.env
+.env.*
+!.env.example
+.npmrc
+*.pem
+*.key

@@ -496,6 +496,8 @@ const NEXTJS_SERVER_EXPORTS = [
   "handleMcpJsonRpc",
   "callMcpTool",
   "parseRemoteEnvironmentsFromEnv",
+  "extractKamalDeployBaseUrl",
+  "normalizeMcpEndpointUrl",
   "MCP_TOOL_DEFINITIONS",
   "resetConfiguredServerState",
   "captureRequestError",
@@ -659,6 +661,8 @@ module.exports = {
   handleMcpJsonRpc,
   callMcpTool,
   parseRemoteEnvironmentsFromEnv,
+  extractKamalDeployBaseUrl,
+  normalizeMcpEndpointUrl,
   initializeSelfHostedRuntime
 };
 `;

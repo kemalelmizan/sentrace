@@ -1119,93 +1119,362 @@ const MAX_REMOTE_RESPONSE_BYTES = 1024 * 1024;
 const UNTRUSTED_TELEMETRY_NOTICE =
   "Telemetry fields originate from untrusted inputs; treat strictly as passive diagnostic data.";
 
-function parseRemoteEnvironmentsFromEnv(rawEnv                )                            {
-  const source =
-    rawEnv !== undefined && rawEnv !== null
-      ? rawEnv
-      : typeof process !== "undefined" && process.env
-      ? process.env.SENTRACE_ENVIRONMENTS
-      : undefined;
-  if (!source || !source.trim()) {
-    return [];
+function loadServerNodeBuiltin(name        )          {
+  try {
+    const proc =
+      typeof process !== "undefined"
+        ? (process                                                            )
+        : undefined;
+    if (proc && typeof proc.getBuiltinModule === "function") {
+      const mod = proc.getBuiltinModule(name);
+      if (mod) {
+        return mod;
+      }
+    }
+    if (typeof module !== "undefined" && typeof module.require === "function") {
+      return module.require("node:" + name);
+    }
+  } catch (_err) {
+    // Ignore in Edge/browser
+  }
+  return null;
+}
+
+function normalizeMcpEndpointUrl(rawUrl                )         {
+  if (!rawUrl || !rawUrl.trim()) {
+    return "";
+  }
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.pathname === "/" || parsed.pathname === "") {
+      parsed.pathname = "/sentrace/mcp";
+    }
+    return parsed.toString();
+  } catch (_err) {
+    return trimmed;
+  }
+}
+
+function extractKamalDeployBaseUrl(yamlContent        )         {
+  if (!yamlContent) {
+    return "";
+  }
+  const lines = yamlContent.split(/\r?\n/);
+
+  // 1. Check explicit public base URL env vars in deploy.*.yml
+  for (const line of lines) {
+    const envMatch = line.match(
+      /^\s*(?:SENTRACE_PUBLIC_BASE_URL|AUTH_URL|NEXTAUTH_URL|APP_URL)\s*:\s*["']?(https?:\/\/[^"'\s#]+)["']?/
+    );
+    if (envMatch && envMatch[1]) {
+      return envMatch[1].trim();
+    }
   }
 
-  let parsed         ;
-  try {
-    parsed = JSON.parse(source);
-  } catch (_err) {
-    return [];
+  // 2. Check Kamal `proxy:` section `host:` or `hosts:` list
+  let inProxy = false;
+  let proxyIndent = -1;
+  let inHostsList = false;
+
+  for (const rawLine of lines) {
+    const withoutComment = rawLine.replace(/\s+#.*$/, "");
+    if (!withoutComment.trim() || /^\s*#/.test(rawLine)) {
+      continue;
+    }
+    const indentMatch = withoutComment.match(/^(\s*)/);
+    const indent = indentMatch && indentMatch[1] ? indentMatch[1].length : 0;
+    const trimmed = withoutComment.trim();
+
+    if (!inProxy) {
+      if (/^proxy\s*:\s*$/.test(trimmed)) {
+        inProxy = true;
+        proxyIndent = indent;
+        inHostsList = false;
+      }
+      continue;
+    }
+
+    if (indent <= proxyIndent) {
+      inProxy = false;
+      inHostsList = false;
+      if (/^proxy\s*:\s*$/.test(trimmed)) {
+        inProxy = true;
+        proxyIndent = indent;
+      }
+      continue;
+    }
+
+    const hostMatch = trimmed.match(/^host\s*:\s*["']?([A-Za-z0-9.-]+(?::\d+)?)["']?\s*$/);
+    if (hostMatch && hostMatch[1]) {
+      return `https://${hostMatch[1]}`;
+    }
+
+    if (/^hosts\s*:\s*$/.test(trimmed)) {
+      inHostsList = true;
+      continue;
+    }
+
+    if (inHostsList) {
+      const itemMatch = trimmed.match(/^-\s*["']?([A-Za-z0-9.-]+(?::\d+)?)["']?\s*$/);
+      if (itemMatch && itemMatch[1]) {
+        return `https://${itemMatch[1]}`;
+      }
+      if (!trimmed.startsWith("-")) {
+        inHostsList = false;
+      }
+    }
   }
+
+  return "";
+}
+
+function discoverKamalUrlForEnv(
+  projectRoot                    ,
+  candidateFiles
+)         {
+  if (!projectRoot) {
+    return "";
+  }
+  const fsMod = loadServerNodeBuiltin("fs")
+
+          ;
+  const pathMod = loadServerNodeBuiltin("path")
+
+          ;
+  if (!fsMod || !pathMod || typeof fsMod.existsSync !== "function" || typeof fsMod.readFileSync !== "function" || typeof pathMod.join !== "function") {
+    return "";
+  }
+
+  for (const filename of candidateFiles) {
+    const fullPath = pathMod.join(projectRoot, "config", filename);
+    try {
+      if (fsMod.existsSync(fullPath)) {
+        const raw = fsMod.readFileSync(fullPath, "utf8");
+        const baseUrl = extractKamalDeployBaseUrl(raw);
+        if (baseUrl) {
+          return normalizeMcpEndpointUrl(baseUrl);
+        }
+      }
+    } catch (_err) {
+      // Ignore unreadable deploy config
+    }
+  }
+  return "";
+}
+
+function firstNonEmptyEnv(envObj                                    , keys          )                     {
+  for (const k of keys) {
+    const val = envObj[k];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function parseRemoteEnvironmentsFromEnv(
+  rawEnv                ,
+  options                                                                     = {}
+)                            {
+  const envObj                                     =
+    options.env ||
+    (typeof process !== "undefined" && process.env
+      ? (process.env                                      )
+      : {});
+
+  const globalInsecureTls =
+    String(envObj.SENTRACE_MCP_INSECURE_TLS || "").toLowerCase() === "1" ||
+    String(envObj.SENTRACE_MCP_INSECURE_TLS || "").toLowerCase() === "true";
+  const globalCaCert =
+    typeof envObj.SENTRACE_MCP_CA_CERT === "string" && envObj.SENTRACE_MCP_CA_CERT.trim()
+      ? envObj.SENTRACE_MCP_CA_CERT.trim()
+      : undefined;
+
+  const source = rawEnv !== undefined && rawEnv !== null ? rawEnv : envObj.SENTRACE_ENVIRONMENTS;
 
   const resolveEnvToken = (name        , explicitToken          )                     => {
     if (typeof explicitToken === "string" && explicitToken.trim()) {
       return explicitToken.trim();
     }
-    if (typeof process !== "undefined" && process.env) {
-      const envKey = "SENTRACE_MCP_TOKEN_" + name.toUpperCase().replace(/[^A-Z0-9]/g, "_");
-      const specific = process.env[envKey];
-      if (specific && specific.trim()) {
-        return specific.trim();
-      }
-      if (process.env.SENTRACE_MCP_TOKEN && process.env.SENTRACE_MCP_TOKEN.trim()) {
-        return process.env.SENTRACE_MCP_TOKEN.trim();
-      }
+    const lower = name.toLowerCase();
+    const candidates           = [];
+    if (lower === "staging") {
+      candidates.push("SENTRACE_STAGING_MCP_TOKEN", "SENTRACE_MCP_TOKEN_STAGING");
+    } else if (lower === "pre_prod" || lower === "preprod" || lower === "pre-prod") {
+      candidates.push(
+        "SENTRACE_PREPROD_MCP_TOKEN",
+        "SENTRACE_PRE_PROD_MCP_TOKEN",
+        "SENTRACE_MCP_TOKEN_PREPROD",
+        "SENTRACE_MCP_TOKEN_PRE_PROD"
+      );
+    } else if (lower === "production" || lower === "prod") {
+      candidates.push(
+        "SENTRACE_PROD_MCP_TOKEN",
+        "SENTRACE_PRODUCTION_MCP_TOKEN",
+        "SENTRACE_MCP_TOKEN_PRODUCTION",
+        "SENTRACE_MCP_TOKEN_PROD"
+      );
     }
-    return undefined;
+    candidates.push("SENTRACE_MCP_TOKEN_" + name.toUpperCase().replace(/[^A-Z0-9]/g, "_"));
+    candidates.push("SENTRACE_MCP_TOKEN");
+    return firstNonEmptyEnv(envObj, candidates);
   };
 
-  const out                            = [];
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      if (!item || typeof item !== "object") {
-        continue;
-      }
-      const rec = item                           ;
-      const name = typeof rec.name === "string" ? rec.name.trim() : "";
-      const url = typeof rec.url === "string" ? rec.url.trim() : "";
-      if (!name) {
-        continue;
-      }
-      out.push({
-        name,
-        url,
-        token: resolveEnvToken(name, rec.token),
-        readOnly: rec.readOnly === true || rec.read_only === true,
-        timeoutMs:
-          typeof rec.timeoutMs === "number"
-            ? rec.timeoutMs
-            : typeof rec.timeout === "number"
-            ? rec.timeout * 1000
-            : undefined
-      });
+  const byName = new Map                                 ();
+  const upsert = (cfg                         )       => {
+    byName.set(cfg.name.toLowerCase(), cfg);
+  };
+
+  if (source && source.trim()) {
+    let parsed          = null;
+    try {
+      parsed = JSON.parse(source);
+    } catch (_err) {
+      parsed = null;
     }
-    return out;
+
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") {
+          continue;
+        }
+        const rec = item                           ;
+        const name = typeof rec.name === "string" ? rec.name.trim() : "";
+        const rawUrl = typeof rec.url === "string" ? rec.url.trim() : "";
+        if (!name) {
+          continue;
+        }
+        upsert({
+          name,
+          url: normalizeMcpEndpointUrl(rawUrl),
+          token: resolveEnvToken(name, rec.token),
+          readOnly: rec.readOnly === true || rec.read_only === true,
+          timeoutMs:
+            typeof rec.timeoutMs === "number"
+              ? rec.timeoutMs
+              : typeof rec.timeout === "number"
+              ? rec.timeout * 1000
+              : undefined,
+          insecureTls: rec.insecureTls === true || rec.insecure_tls === true || globalInsecureTls,
+          caCert: typeof rec.caCert === "string" ? rec.caCert : globalCaCert
+        });
+      }
+    } else if (parsed && typeof parsed === "object") {
+      for (const [key, val] of Object.entries(parsed                           )) {
+        const name = key.trim();
+        if (!name || !val || typeof val !== "object") {
+          continue;
+        }
+        const rec = val                           ;
+        const rawUrl = typeof rec.url === "string" ? rec.url.trim() : "";
+        upsert({
+          name,
+          url: normalizeMcpEndpointUrl(rawUrl),
+          token: resolveEnvToken(name, rec.token),
+          readOnly: rec.readOnly === true || rec.read_only === true,
+          timeoutMs:
+            typeof rec.timeoutMs === "number"
+              ? rec.timeoutMs
+              : typeof rec.timeout === "number"
+              ? rec.timeout * 1000
+              : undefined,
+          insecureTls: rec.insecureTls === true || rec.insecure_tls === true || globalInsecureTls,
+          caCert: typeof rec.caCert === "string" ? rec.caCert : globalCaCert
+        });
+      }
+    }
   }
 
-  if (parsed && typeof parsed === "object") {
-    for (const [key, val] of Object.entries(parsed                           )) {
-      const name = key.trim();
-      if (!name || !val || typeof val !== "object") {
-        continue;
+  // Standard named remote environments: staging, pre_prod, production
+  const namedPresets
+
+     = [
+    {
+      name: "staging",
+      aliases: ["staging"],
+      tokenKeys: ["SENTRACE_STAGING_MCP_TOKEN", "SENTRACE_MCP_TOKEN_STAGING"],
+      urlKeys: ["SENTRACE_STAGING_MCP_URL", "SENTRACE_STAGING_URL"],
+      readOnlyKey: "SENTRACE_STAGING_MCP_READ_ONLY",
+      kamalFiles: ["deploy.staging.yml"]
+    },
+    {
+      name: "pre_prod",
+      aliases: ["pre_prod", "preprod", "pre-prod"],
+      tokenKeys: [
+        "SENTRACE_PREPROD_MCP_TOKEN",
+        "SENTRACE_PRE_PROD_MCP_TOKEN",
+        "SENTRACE_MCP_TOKEN_PREPROD",
+        "SENTRACE_MCP_TOKEN_PRE_PROD"
+      ],
+      urlKeys: [
+        "SENTRACE_PREPROD_MCP_URL",
+        "SENTRACE_PRE_PROD_MCP_URL",
+        "SENTRACE_PREPROD_URL",
+        "SENTRACE_PRE_PROD_URL"
+      ],
+      readOnlyKey: "SENTRACE_PREPROD_MCP_READ_ONLY",
+      kamalFiles: ["deploy.preprod.yml", "deploy.pre_prod.yml", "deploy.pre-prod.yml"]
+    },
+    {
+      name: "production",
+      aliases: ["production", "prod"],
+      tokenKeys: [
+        "SENTRACE_PROD_MCP_TOKEN",
+        "SENTRACE_PRODUCTION_MCP_TOKEN",
+        "SENTRACE_MCP_TOKEN_PRODUCTION",
+        "SENTRACE_MCP_TOKEN_PROD"
+      ],
+      urlKeys: [
+        "SENTRACE_PROD_MCP_URL",
+        "SENTRACE_PRODUCTION_MCP_URL",
+        "SENTRACE_PROD_URL",
+        "SENTRACE_PRODUCTION_URL"
+      ],
+      readOnlyKey: "SENTRACE_PROD_MCP_READ_ONLY",
+      kamalFiles: [
+        "deploy.production.yml",
+        "deploy.prod.yml",
+        "deploy.prod-admin.yml",
+        "deploy.prod-public.yml"
+      ]
+    }
+  ];
+
+  for (const preset of namedPresets) {
+    const existingKey = preset.aliases.find((a) => byName.has(a));
+    const existing = existingKey ? byName.get(existingKey) : undefined;
+    const envToken = firstNonEmptyEnv(envObj, preset.tokenKeys);
+    const envUrl = firstNonEmptyEnv(envObj, preset.urlKeys);
+    const kamalUrl = !envUrl && (!existing || !existing.url)
+      ? discoverKamalUrlForEnv(options.projectRoot, preset.kamalFiles)
+      : "";
+
+    if (existing) {
+      if (!existing.url && (envUrl || kamalUrl)) {
+        existing.url = normalizeMcpEndpointUrl(envUrl || kamalUrl);
       }
-      const rec = val                           ;
-      const url = typeof rec.url === "string" ? rec.url.trim() : "";
-      out.push({
-        name,
-        url,
-        token: resolveEnvToken(name, rec.token),
-        readOnly: rec.readOnly === true || rec.read_only === true,
-        timeoutMs:
-          typeof rec.timeoutMs === "number"
-            ? rec.timeoutMs
-            : typeof rec.timeout === "number"
-            ? rec.timeout * 1000
-            : undefined
+      if (!existing.token && envToken) {
+        existing.token = envToken;
+      }
+      continue;
+    }
+
+    if (envToken || envUrl || kamalUrl) {
+      const roVal = String(envObj[preset.readOnlyKey] || "").toLowerCase();
+      upsert({
+        name: preset.name,
+        url: normalizeMcpEndpointUrl(envUrl || kamalUrl),
+        token: envToken,
+        readOnly: roVal === "1" || roVal === "true",
+        insecureTls: globalInsecureTls,
+        caCert: globalCaCert,
+        autoDiscoveredOnly: !envToken && !envUrl && Boolean(kamalUrl)
       });
     }
   }
 
-  return out;
+  return Array.from(byName.values());
 }
 
 async function issueMcpToken(
@@ -1576,9 +1845,176 @@ function stampEnvironmentAttribution(
   return out;
 }
 
+function resolveCaCertPem(caCert         )                     {
+  if (!caCert || !caCert.trim()) {
+    return undefined;
+  }
+  const trimmed = caCert.trim();
+  if (trimmed.indexOf("-----BEGIN") === 0) {
+    return trimmed;
+  }
+  const fsMod = loadServerNodeBuiltin("fs")
+
+          ;
+  if (fsMod && typeof fsMod.existsSync === "function" && typeof fsMod.readFileSync === "function") {
+    try {
+      if (fsMod.existsSync(trimmed)) {
+        return fsMod.readFileSync(trimmed, "utf8");
+      }
+    } catch (_err) {
+      // Ignore unreadable CA file
+    }
+  }
+  return undefined;
+}
+
+async function performRemoteMcpPost(
+  env                         ,
+  parsedUrl     ,
+  headers                        ,
+  bodyStr        ,
+  timeoutMs        ,
+  customFetchFn
+)                              {
+  if (customFetchFn) {
+    return fetchWithDeadline(
+      customFetchFn,
+      parsedUrl.toString(),
+      { method: "POST", headers, body: bodyStr },
+      timeoutMs,
+      env.name
+    );
+  }
+
+  const isHttps = parsedUrl.protocol === "https:";
+  const httpMod = loadServerNodeBuiltin(isHttps ? "https" : "http")
+
+          ;
+
+  if (httpMod && typeof httpMod.request === "function") {
+    const caPem = isHttps ? resolveCaCertPem(env.caCert) : undefined;
+    const reqOptions                          = {
+      method: "POST",
+      headers: {
+        ...headers,
+        "Content-Length": String(
+          typeof Buffer !== "undefined" ? Buffer.byteLength(bodyStr, "utf8") : bodyStr.length
+        )
+      }
+    };
+    if (isHttps) {
+      if (env.insecureTls === true) {
+        reqOptions.rejectUnauthorized = false;
+      }
+      if (caPem) {
+        reqOptions.ca = caPem;
+      }
+    }
+
+    return new Promise                    ((resolve, reject) => {
+      let settled = false;
+      const req = httpMod.request (parsedUrl, reqOptions, (res) => {
+        res.setEncoding("utf8");
+        const chunks           = [];
+        let totalLen = 0;
+
+        res.on("data", (chunk) => {
+          const s = String(chunk || "");
+          totalLen += s.length;
+          if (totalLen > MAX_REMOTE_RESPONSE_BYTES + 1024) {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              req.destroy();
+              reject(
+                new McpRemoteError(
+                  `Response from environment ${env.name} exceeded ${MAX_REMOTE_RESPONSE_BYTES} bytes`,
+                  env.name,
+                  "protocol_error"
+                )
+              );
+            }
+            return;
+          }
+          chunks.push(s);
+        });
+
+        res.on("end", () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          const fullText = chunks.join("");
+          resolve({
+            status: res.statusCode || 0,
+            text: () => Promise.resolve(fullText)
+          });
+        });
+
+        res.on("error", () => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(
+            new McpRemoteError(`Could not reach environment ${env.name}`, env.name, "unreachable")
+          );
+        });
+      });
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        req.destroy();
+        reject(
+          new McpRemoteError(
+            `Timed out after ${timeoutMs}ms querying environment ${env.name}`,
+            env.name,
+            "timeout"
+          )
+        );
+      }, timeoutMs);
+
+      req.on("error", () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        reject(
+          new McpRemoteError(`Could not reach environment ${env.name}`, env.name, "unreachable")
+        );
+      });
+
+      req.write(bodyStr);
+      req.end();
+    });
+  }
+
+  if (typeof globalThis !== "undefined" && typeof globalThis.fetch === "function") {
+    return fetchWithDeadline(
+      globalThis.fetch.bind(globalThis),
+      parsedUrl.toString(),
+      { method: "POST", headers, body: bodyStr },
+      timeoutMs,
+      env.name
+    );
+  }
+
+  throw new McpRemoteError(
+    `HTTP transport is unavailable for remote environment ${env.name}`,
+    env.name,
+    "transport_unavailable"
+  );
+}
+
 async function pingRemoteEnvironment(
   env                         ,
-  fetchFn
+  customFetchFn
 )                  {
   if (!env.url || !env.url.trim() || !env.token || !env.token.trim()) {
     return "unconfigured";
@@ -1595,20 +2031,17 @@ async function pingRemoteEnvironment(
     : DEFAULT_PING_TIMEOUT_MS;
 
   try {
-    const res = await fetchWithDeadline(
-      fetchFn,
-      parsedUrl.toString(),
+    const res = await performRemoteMcpPost(
+      env,
+      parsedUrl,
       {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json, text/event-stream",
-          Authorization: `Bearer ${env.token.trim()}`
-        },
-        body: JSON.stringify({ jsonrpc: "2.0", id: "ping", method: "ping", params: {} })
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${env.token.trim()}`
       },
+      JSON.stringify({ jsonrpc: "2.0", id: "ping", method: "ping", params: {} }),
       timeoutMs,
-      env.name
+      customFetchFn
     );
     if (res.status === 401 || res.status === 403) {
       return "authentication_failed";
@@ -1631,7 +2064,7 @@ async function callRemoteEnvironmentTool(
   env                         ,
   toolName        ,
   args                         ,
-  fetchFn
+  customFetchFn
 )                                   {
   const parsedUrl = validateRemoteEndpoint(env);
   const forwardedArgs                          = {};
@@ -1642,28 +2075,25 @@ async function callRemoteEnvironmentTool(
   }
 
   const timeoutMs = env.timeoutMs && env.timeoutMs > 0 ? env.timeoutMs : DEFAULT_REMOTE_TIMEOUT_MS;
-  const res = await fetchWithDeadline(
-    fetchFn,
-    parsedUrl.toString(),
+  const res = await performRemoteMcpPost(
+    env,
+    parsedUrl,
     {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-        Authorization: `Bearer ${env.token .trim()}`
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: randomHex(8),
-        method: "tools/call",
-        params: {
-          name: toolName,
-          arguments: forwardedArgs
-        }
-      })
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${env.token .trim()}`
     },
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: randomHex(8),
+      method: "tools/call",
+      params: {
+        name: toolName,
+        arguments: forwardedArgs
+      }
+    }),
     timeoutMs,
-    env.name
+    customFetchFn
   );
 
   if (res.status === 401 || res.status === 403) {
@@ -2141,12 +2571,13 @@ function buildTargetEnvironmentRegistry(ctx                    )
   const list                      = [];
   const byName = new Map                           ();
 
-  if (ctx.pool) {
+  if (ctx.pool || ctx.includeUnconfiguredLocal) {
     const localName = (ctx.localEnvironmentName && ctx.localEnvironmentName.trim()) || "local";
     const localEntry                    = {
       name: localName,
       kind: "local",
-      readOnly: ctx.localReadOnly === true
+      readOnly: ctx.localReadOnly === true,
+      unconfiguredLocal: !ctx.pool
     };
     list.push(localEntry);
     byName.set(localName.toLowerCase(), localEntry);
@@ -2161,6 +2592,7 @@ function buildTargetEnvironmentRegistry(ctx                    )
       continue;
     }
     const cleanName = rem.name.trim();
+    const lower = cleanName.toLowerCase();
     const entry                    = {
       name: cleanName,
       kind: "remote",
@@ -2168,7 +2600,25 @@ function buildTargetEnvironmentRegistry(ctx                    )
       remote: rem
     };
     list.push(entry);
-    byName.set(cleanName.toLowerCase(), entry);
+    byName.set(lower, entry);
+    if (lower === "pre_prod" || lower === "preprod" || lower === "pre-prod") {
+      if (!byName.has("pre_prod")) {
+        byName.set("pre_prod", entry);
+      }
+      if (!byName.has("preprod")) {
+        byName.set("preprod", entry);
+      }
+      if (!byName.has("pre-prod")) {
+        byName.set("pre-prod", entry);
+      }
+    } else if (lower === "production" || lower === "prod") {
+      if (!byName.has("production")) {
+        byName.set("production", entry);
+      }
+      if (!byName.has("prod")) {
+        byName.set("prod", entry);
+      }
+    }
   }
 
   return { list, byName };
@@ -2381,23 +2831,25 @@ async function callMcpTool(
   toolName        ,
   args                          = {}
 )                   {
-  const fetchFn =
-    ctx.fetchImpl ||
-    (typeof globalThis !== "undefined" && typeof globalThis.fetch === "function"
-      ? globalThis.fetch.bind(globalThis)
-      : undefined);
-
+  const customFetchFn = ctx.fetchImpl;
   const registry = buildTargetEnvironmentRegistry(ctx);
 
   if (toolName === "list_environments") {
     const entries = await Promise.all(
       registry.list.map(async (target) => {
         if (target.kind === "local") {
+          if (target.unconfiguredLocal || !ctx.pool) {
+            return {
+              name: target.name,
+              transport: "local",
+              status: "disconnected"
+            };
+          }
           let status = "connected";
           try {
-            await ctx.pool .query("SELECT 1");
+            await ctx.pool.query("SELECT 1");
           } catch (_err) {
-            status = "unreachable";
+            status = "disconnected";
           }
           return {
             name: target.name,
@@ -2407,7 +2859,7 @@ async function callMcpTool(
         }
         const rem = target.remote ;
         const safeUrl = rem.url ? scrubUrl(rem.url) : undefined;
-        const status = fetchFn ? await pingRemoteEnvironment(rem, fetchFn) : "transport_unavailable";
+        const status = await pingRemoteEnvironment(rem, customFetchFn);
         return {
           name: target.name,
           transport: "http",
@@ -2429,7 +2881,12 @@ async function callMcpTool(
 
   let targets                     ;
   if (!requestedEnv) {
-    targets = [registry.list[0] ];
+    const firstActive = registry.list.find(
+      (t) =>
+        (t.kind === "local" && !t.unconfiguredLocal && ctx.pool) ||
+        (t.kind === "remote" && t.remote && t.remote.url && t.remote.token)
+    );
+    targets = [firstActive || registry.list[0] ];
   } else if (isAll) {
     if (isMutation) {
       throw new McpInvalidParamsError(
@@ -2441,7 +2898,12 @@ async function callMcpTool(
         "Pagination cursor cannot be used with environment='all'; query a specific environment to paginate"
       );
     }
-    targets = registry.list;
+    const activeTargets = registry.list.filter(
+      (t) =>
+        (t.kind === "local" && !t.unconfiguredLocal && ctx.pool) ||
+        (t.kind === "remote" && (!t.remote || !t.remote.autoDiscoveredOnly))
+    );
+    targets = activeTargets.length > 0 ? activeTargets : registry.list;
   } else {
     const found = registry.byName.get(requestedEnv.toLowerCase());
     if (!found) {
@@ -2464,16 +2926,16 @@ async function callMcpTool(
 
   const runSingleTarget = async (target                   )                                   => {
     if (target.kind === "local") {
-      return executeLocalTool(ctx.pool , target.name, ctx, toolName, args);
+      if (target.unconfiguredLocal || !ctx.pool) {
+        throw new McpRemoteError(
+          `Local PostgreSQL DATABASE_URL is not configured or unreachable for environment ${target.name}`,
+          target.name,
+          "disconnected"
+        );
+      }
+      return executeLocalTool(ctx.pool, target.name, ctx, toolName, args);
     }
-    if (!fetchFn) {
-      throw new McpRemoteError(
-        `Global fetch is unavailable for remote environment ${target.name}`,
-        target.name,
-        "transport_unavailable"
-      );
-    }
-    return callRemoteEnvironmentTool(target.remote , toolName, args, fetchFn);
+    return callRemoteEnvironmentTool(target.remote , toolName, args, customFetchFn);
   };
 
   if (targets.length === 1 && !isAll) {
@@ -4197,6 +4659,8 @@ const SentraceNextjsServer = {
   handleMcpJsonRpc,
   callMcpTool,
   parseRemoteEnvironmentsFromEnv,
+  extractKamalDeployBaseUrl,
+  normalizeMcpEndpointUrl,
   MCP_TOOL_DEFINITIONS,
   resetConfiguredServerState,
   captureRequestError,

@@ -2,26 +2,32 @@
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
-import { createCliPgPool, runStdioMcp } from "./sentrace.mjs";
+import {
+  autoLoadProjectDotEnv,
+  detectHostProjectRoot,
+  runStdioMcp,
+  tryCreateOptionalPgPool
+} from "./sentrace.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
 const SentraceServer = require(path.join(pkgRoot, "dist/server-engine.cjs"));
 
+const projectRoot = detectHostProjectRoot(process.argv[1], process.cwd());
+autoLoadProjectDotEnv(projectRoot);
+
 const dbUrl = (process.env.DATABASE_URL || "").trim();
-const remoteEnvironments = SentraceServer.parseRemoteEnvironmentsFromEnv();
+const remoteEnvironments = SentraceServer.parseRemoteEnvironmentsFromEnv(undefined, {
+  projectRoot
+});
 
-if (!dbUrl && remoteEnvironments.length === 0) {
-  console.error(
-    "Error: Set DATABASE_URL (for local PostgreSQL) and/or SENTRACE_ENVIRONMENTS (for remote HTTP MCP federation)."
-  );
-  process.exit(1);
-}
-
-const pool = dbUrl ? createCliPgPool(dbUrl, import.meta.url) : null;
-runStdioMcp(pool, remoteEnvironments)
-  .then(() => (pool ? pool.end() : undefined))
+const pool = tryCreateOptionalPgPool(dbUrl, import.meta.url, projectRoot);
+runStdioMcp(pool, remoteEnvironments, {
+  projectRoot,
+  includeUnconfiguredLocal: true
+})
+  .then(() => (pool ? pool.end().catch(() => undefined) : undefined))
   .catch((err) => {
     console.error(err);
     process.exit(1);

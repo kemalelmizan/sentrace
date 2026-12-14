@@ -23,12 +23,120 @@ function hasFlag(args, name) {
   return args.includes(name);
 }
 
-export function resolvePgModule(callerMetaUrl = import.meta.url) {
-  const candidates = [() => createRequire(callerMetaUrl)("pg")];
+export function detectHostProjectRoot(argv1 = process.argv[1], fallbackCwd = process.cwd()) {
+  if (argv1) {
+    // Resolve relative segments WITHOUT fs.realpathSync so `<repo>/node_modules/.bin/sentrace-mcp`
+    // stays anchored inside `<repo>` instead of jumping into a global `.pnpm` store.
+    const logicalPath = path.resolve(argv1);
+    const normalized = logicalPath.replace(/\\/g, "/");
+    const nmMarker = "/node_modules/";
+    const nmIdx = normalized.indexOf(nmMarker);
+    if (nmIdx > 0) {
+      const candidateRoot = logicalPath.slice(0, nmIdx);
+      if (fs.existsSync(path.join(candidateRoot, "package.json"))) {
+        return candidateRoot;
+      }
+    }
+
+    let cursor = path.dirname(logicalPath);
+    for (let depth = 0; depth < 8; depth += 1) {
+      const pkgJsonPath = path.join(cursor, "package.json");
+      if (fs.existsSync(pkgJsonPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+          if (!parsed || parsed.name !== "sentrace") {
+            return cursor;
+          }
+        } catch (_err) {
+          return cursor;
+        }
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        break;
+      }
+      cursor = parent;
+    }
+  }
+  return fallbackCwd;
+}
+
+export function parseDotEnvContent(rawContent) {
+  const result = {};
+  if (!rawContent) {
+    return result;
+  }
+  const lines = rawContent.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    const withoutExport = trimmed.startsWith("export ") ? trimmed.slice(7).trim() : trimmed;
+    const eqIdx = withoutExport.indexOf("=");
+    if (eqIdx <= 0) {
+      continue;
+    }
+    const key = withoutExport.slice(0, eqIdx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      continue;
+    }
+    let val = withoutExport.slice(eqIdx + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      const quote = val[0];
+      val = val.slice(1, -1);
+      if (quote === '"') {
+        val = val.replace(/\\n/g, "\n").replace(/\\"/g, '"');
+      }
+    } else {
+      const hashIdx = val.indexOf(" #");
+      if (hashIdx !== -1) {
+        val = val.slice(0, hashIdx).trim();
+      }
+    }
+    result[key] = val;
+  }
+  return result;
+}
+
+export function autoLoadProjectDotEnv(projectRoot, targetEnv = process.env) {
+  if (!projectRoot) {
+    return;
+  }
+  if (targetEnv.DATABASE_URL && targetEnv.DATABASE_URL.trim()) {
+    return;
+  }
+  for (const filename of [".env.local", ".env"]) {
+    const envPath = path.join(projectRoot, filename);
+    if (!fs.existsSync(envPath)) {
+      continue;
+    }
+    try {
+      const parsed = parseDotEnvContent(fs.readFileSync(envPath, "utf8"));
+      for (const [k, v] of Object.entries(parsed)) {
+        if (targetEnv[k] === undefined || targetEnv[k] === "") {
+          targetEnv[k] = v;
+        }
+      }
+    } catch (_err) {
+      // Ignore unreadable .env files
+    }
+  }
+}
+
+export function resolvePgModule(callerMetaUrl = import.meta.url, projectRoot = detectHostProjectRoot()) {
+  const candidates = [];
+  if (projectRoot) {
+    candidates.push(() => createRequire(path.join(projectRoot, "package.json"))("pg"));
+  }
   if (process.argv[1]) {
     const argvPath = path.resolve(process.argv[1]);
     candidates.push(() => createRequire(argvPath)("pg"));
   }
+  candidates.push(() => createRequire(callerMetaUrl)("pg"));
   candidates.push(() => createRequire(path.join(process.cwd(), "package.json"))("pg"));
 
   for (const tryLoad of candidates) {
@@ -44,8 +152,8 @@ export function resolvePgModule(callerMetaUrl = import.meta.url) {
   return null;
 }
 
-export function createCliPgPool(dbUrl, callerMetaUrl = import.meta.url) {
-  const pg = resolvePgModule(callerMetaUrl);
+export function createCliPgPool(dbUrl, callerMetaUrl = import.meta.url, projectRoot = detectHostProjectRoot()) {
+  const pg = resolvePgModule(callerMetaUrl, projectRoot);
   if (!pg) {
     console.error("Error: 'pg' package is required. Install it with `npm install pg` or `pnpm add pg`.");
     process.exit(1);
@@ -53,69 +161,105 @@ export function createCliPgPool(dbUrl, callerMetaUrl = import.meta.url) {
   const pool = new pg.Pool({ connectionString: dbUrl, max: 4, connectionTimeoutMillis: 5000 });
   if (typeof pool.on === "function") {
     pool.on("error", (err) => {
-      console.warn("[sentrace] PostgreSQL idle client error:", err && err.message ? err.message : err);
+      console.error("[sentrace] PostgreSQL idle client error:", err && err.message ? err.message : err);
     });
   }
   return pool;
 }
 
+export function tryCreateOptionalPgPool(
+  dbUrl,
+  callerMetaUrl = import.meta.url,
+  projectRoot = detectHostProjectRoot()
+) {
+  if (!dbUrl || !dbUrl.trim()) {
+    return null;
+  }
+  const pg = resolvePgModule(callerMetaUrl, projectRoot);
+  if (!pg) {
+    return null;
+  }
+  try {
+    const pool = new pg.Pool({ connectionString: dbUrl.trim(), max: 4, connectionTimeoutMillis: 5000 });
+    if (typeof pool.on === "function") {
+      pool.on("error", (err) => {
+        console.error("[sentrace] PostgreSQL idle client error:", err && err.message ? err.message : err);
+      });
+    }
+    return pool;
+  } catch (_err) {
+    return null;
+  }
+}
+
 function requirePool() {
+  const projectRoot = detectHostProjectRoot();
+  autoLoadProjectDotEnv(projectRoot);
   const dbUrl = (process.env.DATABASE_URL || "").trim();
   if (!dbUrl) {
     console.error("Error: DATABASE_URL environment variable is required.");
     process.exit(1);
   }
-  return createCliPgPool(dbUrl, import.meta.url);
+  return createCliPgPool(dbUrl, import.meta.url, projectRoot);
 }
 
-export async function runStdioMcp(pool, remoteEnvironmentsOverride) {
+export async function runStdioMcp(pool, remoteEnvironmentsOverride, options = {}) {
+  const projectRoot = options.projectRoot || detectHostProjectRoot();
   const remoteEnvironments =
     remoteEnvironmentsOverride !== undefined
       ? remoteEnvironmentsOverride
-      : SentraceServer.parseRemoteEnvironmentsFromEnv();
+      : SentraceServer.parseRemoteEnvironmentsFromEnv(undefined, { projectRoot });
 
-  const localReadOnly =
-    String(process.env.SENTRACE_MCP_READ_ONLY || "").toLowerCase() === "false" ||
-    String(process.env.SENTRACE_MCP_ALLOW_WRITE || "").toLowerCase() === "true"
-      ? false
-      : false; // Preserve read/write parity unless SENTRACE_MCP_READ_ONLY=true is explicitly set
   const explicitReadOnly =
     String(process.env.SENTRACE_MCP_READ_ONLY || "").toLowerCase() === "true";
 
   const localEnvName =
     (process.env.SENTRACE_LOCAL_ENV_NAME && process.env.SENTRACE_LOCAL_ENV_NAME.trim()) ||
-    (process.env.NODE_ENV && process.env.NODE_ENV.trim()) ||
     "local";
 
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    try {
-      const req = JSON.parse(trimmed);
-      const res = await SentraceServer.handleMcpJsonRpc(
-        {
-          pool: pool || null,
-          localEnvironmentName: localEnvName,
-          localReadOnly: explicitReadOnly || localReadOnly,
-          remoteEnvironments
-        },
-        req
-      );
-      if (res !== null) {
-        process.stdout.write(JSON.stringify(res) + "\n");
+  const includeUnconfiguredLocal =
+    options.includeUnconfiguredLocal !== undefined ? options.includeUnconfiguredLocal : true;
+
+  const rawStdoutWrite = process.stdout.write.bind(process.stdout);
+  const origConsoleLog = console.log;
+  console.log = (...args) => {
+    console.error(...args);
+  };
+
+  try {
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
       }
-    } catch (err) {
-      process.stdout.write(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" }
-        }) + "\n"
-      );
+      try {
+        const req = JSON.parse(trimmed);
+        const res = await SentraceServer.handleMcpJsonRpc(
+          {
+            pool: pool || null,
+            includeUnconfiguredLocal,
+            localEnvironmentName: localEnvName,
+            localReadOnly: explicitReadOnly,
+            remoteEnvironments
+          },
+          req
+        );
+        if (res !== null) {
+          rawStdoutWrite(JSON.stringify(res) + "\n");
+        }
+      } catch (err) {
+        rawStdoutWrite(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" }
+          }) + "\n"
+        );
+      }
     }
+  } finally {
+    console.log = origConsoleLog;
   }
 }
 
@@ -135,7 +279,7 @@ Commands:
   tokens:list                     List MCP tokens
   tokens:revoke <id>              Revoke an MCP token
   retention:cleanup [--days 30]   Delete events older than N days and orphan issues
-  mcp                             Start stdio MCP server (DATABASE_URL and/or SENTRACE_ENVIRONMENTS)
+  mcp                             Start stdio MCP server (auto-loads .env + remote envs)
 `);
     return;
   }
@@ -153,20 +297,16 @@ Commands:
   }
 
   if (cmd === "mcp") {
+    const projectRoot = detectHostProjectRoot();
+    autoLoadProjectDotEnv(projectRoot);
     const dbUrl = (process.env.DATABASE_URL || "").trim();
-    const remoteEnvs = SentraceServer.parseRemoteEnvironmentsFromEnv();
-    if (!dbUrl && remoteEnvs.length === 0) {
-      console.error(
-        "Error: Set DATABASE_URL (for local PostgreSQL) and/or SENTRACE_ENVIRONMENTS (for remote HTTP MCP federation)."
-      );
-      process.exit(1);
-    }
-    const pool = dbUrl ? createCliPgPool(dbUrl, import.meta.url) : null;
+    const remoteEnvs = SentraceServer.parseRemoteEnvironmentsFromEnv(undefined, { projectRoot });
+    const pool = tryCreateOptionalPgPool(dbUrl, import.meta.url, projectRoot);
     try {
-      await runStdioMcp(pool, remoteEnvs);
+      await runStdioMcp(pool, remoteEnvs, { projectRoot, includeUnconfiguredLocal: true });
     } finally {
       if (pool) {
-        await pool.end();
+        await pool.end().catch(() => undefined);
       }
     }
     return;
@@ -248,7 +388,7 @@ Commands:
       process.exit(1);
     }
   } finally {
-    await pool.end();
+    await pool.end().catch(() => undefined);
   }
 }
 

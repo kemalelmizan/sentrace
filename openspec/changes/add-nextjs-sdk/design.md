@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for motivation. Currently, `packages/sentrace` (`0.1.7`) builds a browser-only core (`index.mjs`, `index.cjs`, `sentrace.browser.js`) and a React wrapper (`react.mjs`, `react.cjs`, plus `react/` fallback directory) using `scripts/build.mjs` and Node's built-in `stripTypeScriptTypes`. `BrowserClient` and `createBrowserTransport` rely on browser globals (`window`, `document`, `navigator`) and Rails `<meta>` / Hotwire hooks. Next.js 15/16+ App Router applications (such as `idcard` on Next.js 16.3.6 with `src/instrumentation.ts`, `src/proxy.ts`, and `src/app/`) execute application code across three environments: Browser, Node.js Server, and Edge.
+See `proposal.md` for motivation. Currently, `packages/sentrace` (`0.1.7`) builds a browser-only core (`index.mjs`, `index.cjs`, `sentrace.browser.js`) and a React wrapper (`react.mjs`, `react.cjs`, plus `react/` fallback directory) using `scripts/build.mjs` and Node's built-in `stripTypeScriptTypes`. `BrowserClient` and `createBrowserTransport` rely on browser globals (`window`, `document`, `navigator`) and Rails `<meta>` / Hotwire hooks. Next.js 15/16+ App Router applications (with `src/instrumentation.ts`, `src/proxy.ts`, and `src/app/`) execute application code across three environments: Browser, Node.js Server, and Edge.
 
 ## Goals / Non-Goals
 
