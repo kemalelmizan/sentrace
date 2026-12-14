@@ -85,17 +85,65 @@ export interface SentraceMetaTagsProps {
 let pendingConfigureOptions: SentraceConfigureOptions | null = null;
 let lastConfigureRetryAt = 0;
 
+function unwrapDefaultExport<T>(mod: T & { default?: T }, checkKey: keyof T): T {
+  if (
+    mod &&
+    mod.default &&
+    typeof (mod.default as Record<string, unknown>)[checkKey as string] === "function"
+  ) {
+    return mod.default;
+  }
+  return mod;
+}
+
+function requireFromHostApp(pkgId: string): unknown {
+  try {
+    const proc =
+      typeof process !== "undefined"
+        ? (process as unknown as {
+            cwd?: () => string;
+            getBuiltinModule?: (n: string) => unknown;
+          })
+        : undefined;
+    let modBuiltin: { createRequire?: (filename: string) => (id: string) => unknown } | null = null;
+    if (proc && typeof proc.getBuiltinModule === "function") {
+      modBuiltin = proc.getBuiltinModule("module") as {
+        createRequire?: (filename: string) => (id: string) => unknown;
+      } | null;
+    }
+    if (!modBuiltin && typeof module !== "undefined" && typeof module.require === "function") {
+      modBuiltin = module.require("node:" + "module") as {
+        createRequire?: (filename: string) => (id: string) => unknown;
+      } | null;
+    }
+    if (modBuiltin && typeof modBuiltin.createRequire === "function") {
+      const cwdPkg =
+        proc && typeof proc.cwd === "function" ? proc.cwd() + "/package.json" : "/package.json";
+      const hostReq = modBuiltin.createRequire(cwdPkg);
+      return hostReq(pkgId);
+    }
+  } catch (_err) {
+    // Host app does not expose pkgId at process.cwd()
+  }
+  return null;
+}
+
 function loadReactSync(): typeof ReactNamespace | null {
   try {
     if (typeof module !== "undefined" && typeof module.require === "function") {
       const mod = module.require("react") as typeof ReactNamespace & { default?: typeof ReactNamespace };
-      return mod && (mod as { default?: typeof ReactNamespace }).default &&
-        typeof (mod as { default?: typeof ReactNamespace }).default!.createElement === "function"
-        ? (mod as { default: typeof ReactNamespace }).default
-        : mod;
+      if (mod) {
+        return unwrapDefaultExport(mod, "createElement");
+      }
     }
   } catch (_err) {
-    // React not available synchronously
+    // Fall through to host app cwd resolution (e.g. external pnpm link:)
+  }
+  const hostMod = requireFromHostApp("react") as
+    | (typeof ReactNamespace & { default?: typeof ReactNamespace })
+    | null;
+  if (hostMod) {
+    return unwrapDefaultExport(hostMod, "createElement");
   }
   return null;
 }
@@ -107,7 +155,7 @@ async function loadReactAsync(): Promise<typeof ReactNamespace | null> {
   }
   try {
     const mod = (await import("react")) as typeof ReactNamespace & { default?: typeof ReactNamespace };
-    return mod && mod.default && typeof mod.default.createElement === "function" ? mod.default : mod;
+    return unwrapDefaultExport(mod, "createElement");
   } catch (_err) {
     return null;
   }
@@ -207,13 +255,18 @@ export async function SentraceMetaTags(
 
   let hdrs: HeaderInput = props.headers;
   if (!hdrs) {
+    let nextHeadersMod: { headers?: () => unknown } | null = null;
     try {
-      const nextHeadersMod = await import("next/headers");
-      if (nextHeadersMod && typeof nextHeadersMod.headers === "function") {
-        hdrs = (await nextHeadersMod.headers()) as unknown as HeaderInput;
-      }
+      nextHeadersMod = (await import("next/headers")) as { headers?: () => unknown };
     } catch (_err) {
-      // Not inside a Next.js request context
+      nextHeadersMod = requireFromHostApp("next/" + "headers") as { headers?: () => unknown } | null;
+    }
+    if (nextHeadersMod && typeof nextHeadersMod.headers === "function") {
+      try {
+        hdrs = (await nextHeadersMod.headers()) as unknown as HeaderInput;
+      } catch (_callErr) {
+        // Not inside a Next.js request context
+      }
     }
   }
 

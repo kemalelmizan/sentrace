@@ -166,10 +166,19 @@ function propagateNextRequest                               (
   const requestHeaders = new Headers(request.headers               );
   requestHeaders.set("x-request-id", requestId);
 
-  const response =
-    typeof nextOrResponseClass === "function"
-      ? nextOrResponseClass({ request: { headers: requestHeaders } })
-      : nextOrResponseClass.next({ request: { headers: requestHeaders } });
+  const hasStaticNext =
+    nextOrResponseClass !== null &&
+    (typeof nextOrResponseClass === "object" || typeof nextOrResponseClass === "function") &&
+    "next" in nextOrResponseClass &&
+    typeof (nextOrResponseClass                      ).next === "function";
+
+  const response = hasStaticNext
+    ? (nextOrResponseClass                                                               ).next({
+        request: { headers: requestHeaders }
+      })
+    : (nextOrResponseClass                                                         )({
+        request: { headers: requestHeaders }
+      });
 
   try {
     response.headers.set("x-request-id", requestId);
@@ -2640,17 +2649,64 @@ function resetServerClient()       {
 let pendingConfigureOptions                                  = null;
 let lastConfigureRetryAt = 0;
 
+function unwrapDefaultExport   (mod                     , checkKey         )    {
+  if (
+    mod &&
+    mod.default &&
+    typeof (mod.default                           )[checkKey          ] === "function"
+  ) {
+    return mod.default;
+  }
+  return mod;
+}
+
+function requireFromHostApp(pkgId        )          {
+  try {
+    const proc =
+      typeof process !== "undefined"
+        ? (process
+
+           )
+        : undefined;
+    let modBuiltin                                                                           = null;
+    if (proc && typeof proc.getBuiltinModule === "function") {
+      modBuiltin = proc.getBuiltinModule("module")
+
+              ;
+    }
+    if (!modBuiltin && typeof module !== "undefined" && typeof module.require === "function") {
+      modBuiltin = module.require("node:" + "module")
+
+              ;
+    }
+    if (modBuiltin && typeof modBuiltin.createRequire === "function") {
+      const cwdPkg =
+        proc && typeof proc.cwd === "function" ? proc.cwd() + "/package.json" : "/package.json";
+      const hostReq = modBuiltin.createRequire(cwdPkg);
+      return hostReq(pkgId);
+    }
+  } catch (_err) {
+    // Host app does not expose pkgId at process.cwd()
+  }
+  return null;
+}
+
 function loadReactSync()                               {
   try {
     if (typeof module !== "undefined" && typeof module.require === "function") {
       const mod = module.require("react")                                                               ;
-      return mod && (mod                                       ).default &&
-        typeof (mod                                       ).default .createElement === "function"
-        ? (mod                                      ).default
-        : mod;
+      if (mod) {
+        return unwrapDefaultExport(mod, "createElement");
+      }
     }
   } catch (_err) {
-    // React not available synchronously
+    // Fall through to host app cwd resolution (e.g. external pnpm link:)
+  }
+  const hostMod = requireFromHostApp("react")
+
+          ;
+  if (hostMod) {
+    return unwrapDefaultExport(hostMod, "createElement");
   }
   return null;
 }
@@ -2662,7 +2718,7 @@ async function loadReactAsync()                                        {
   }
   try {
     const mod = (await import("react"))                                                               ;
-    return mod && mod.default && typeof mod.default.createElement === "function" ? mod.default : mod;
+    return unwrapDefaultExport(mod, "createElement");
   } catch (_err) {
     return null;
   }
@@ -2762,13 +2818,18 @@ async function SentraceMetaTags(
 
   let hdrs              = props.headers;
   if (!hdrs) {
+    let nextHeadersMod                                     = null;
     try {
-      const nextHeadersMod = await import("next/headers");
-      if (nextHeadersMod && typeof nextHeadersMod.headers === "function") {
-        hdrs = (await nextHeadersMod.headers())                          ;
-      }
+      nextHeadersMod = (await import("next/headers"))                               ;
     } catch (_err) {
-      // Not inside a Next.js request context
+      nextHeadersMod = requireFromHostApp("next/" + "headers")                                      ;
+    }
+    if (nextHeadersMod && typeof nextHeadersMod.headers === "function") {
+      try {
+        hdrs = (await nextHeadersMod.headers())                          ;
+      } catch (_callErr) {
+        // Not inside a Next.js request context
+      }
     }
   }
 

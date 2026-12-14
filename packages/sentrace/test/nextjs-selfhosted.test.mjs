@@ -521,21 +521,45 @@ test("nextjs.server imports without react installed, configure() fails open + gu
   assert.equal(envelopes[0].exception.values[0].mechanism.type, "nextjs.error_boundary");
   assert.equal(envelopes[0].exception.values[0].mechanism.handled, false);
 
-  // 4. propagateNextRequest one-liner
+  // 4. propagateNextRequest one-liner with actual ES6 class (NextResponse) + withRequestId callback
   let capturedReqHeaders = null;
-  const fakeNextResponse = {
-    next(init) {
+  class FakeNextResponse extends Response {
+    static next(init) {
       capturedReqHeaders = init.request.headers;
-      return new Response(null, { status: 200 });
+      return new FakeNextResponse(null, { status: 200 });
     }
-  };
+  }
   const res = SentraceNoReact.propagateNextRequest(
     new Request("https://idcard.example.com/admin"),
-    fakeNextResponse
+    FakeNextResponse
   );
   const propagatedId = res.headers.get("x-request-id");
   assert.ok(propagatedId);
   assert.equal(capturedReqHeaders.get("x-request-id"), propagatedId);
+
+  const cbRes = SentraceNoReact.withRequestId(
+    new Request("https://idcard.example.com/admin", { headers: { "x-request-id": "existing-req-9" } }),
+    (init) => FakeNextResponse.next(init)
+  );
+  assert.equal(cbRes.headers.get("x-request-id"), "existing-req-9");
+
+  // 5. External pnpm link: <SentraceMetaTags /> resolves react from host process.cwd() when sentrace/ has no node_modules/react
+  const hostAppHarness = createSelfHostedHarness();
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(hostAppHarness.tmpDir);
+    fs.writeFileSync(path.join(hostAppHarness.tmpDir, "package.json"), JSON.stringify({ name: "host-app", private: true }));
+    const mockPool = createMockPgPool();
+    await SentraceNoReact.configure({ projectSlug: "idcard", pool: mockPool, autoMigrate: true });
+    const metaNode = await SentraceNoReact.SentraceMetaTags({
+      headers: { host: "idcard.example.com", "x-forwarded-proto": "https" }
+    });
+    assert.ok(metaNode, "<SentraceMetaTags /> should resolve react from host app process.cwd()");
+    assert.equal(metaNode.props.children[0].props.name, "sentrace-dsn");
+  } finally {
+    process.chdir(prevCwd);
+    hostAppHarness.cleanup();
+  }
 
   // 5. "use client"; at byte 0 of sentrace/nextjs/client
   const sessionEsm = fs.readFileSync(path.join(pkgRoot, "dist/nextjs.session.mjs"), "utf8");

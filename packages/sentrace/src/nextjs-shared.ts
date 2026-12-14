@@ -231,10 +231,19 @@ export function propagateNextRequest<R extends Response = Response>(
   const requestHeaders = new Headers(request.headers as HeadersInit);
   requestHeaders.set("x-request-id", requestId);
 
-  const response =
-    typeof nextOrResponseClass === "function"
-      ? nextOrResponseClass({ request: { headers: requestHeaders } })
-      : nextOrResponseClass.next({ request: { headers: requestHeaders } });
+  const hasStaticNext =
+    nextOrResponseClass !== null &&
+    (typeof nextOrResponseClass === "object" || typeof nextOrResponseClass === "function") &&
+    "next" in nextOrResponseClass &&
+    typeof (nextOrResponseClass as { next?: unknown }).next === "function";
+
+  const response = hasStaticNext
+    ? (nextOrResponseClass as { next(init: { request: { headers: Headers } }): Response }).next({
+        request: { headers: requestHeaders }
+      })
+    : (nextOrResponseClass as (init: { request: { headers: Headers } }) => Response)({
+        request: { headers: requestHeaders }
+      });
 
   try {
     response.headers.set("x-request-id", requestId);
